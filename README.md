@@ -12,14 +12,17 @@ Warner Bros. Games, WB Games Montréal, Rocksteady Studios or DC.
 Go to the **[latest release](https://github.com/Paul-Tair/BmSDK-Arkham-Origins-port/releases/latest)**
 and download both files:
 
-1. **`BmSDK-AO-1.0.0.zip`**: BmSDK-AO. Install this first.
-2. **`ArkhamOrigins-SplitScreen-1.0.0.zip`**: the split-screen mod.
+1. **`BmSDK-AO.zip`**: BmSDK-AO. Install this first.
+2. **`ArkhamOrigins-SplitScreen.zip`**: the split-screen mod.
+
+Or, on this page, click the green **Code** button and choose **Download ZIP**: that one file holds both
+folders.
 
 ## Install
 
 1. Close the game.
-2. Extract `BmSDK-AO-1.0.0.zip`, open the `BmSDK-AO` folder and double-click **`Install.bat`**.
-3. Extract `ArkhamOrigins-SplitScreen-1.0.0.zip`, open the `ArkhamOrigins-SplitScreen` folder and
+2. Extract `BmSDK-AO.zip`, open the `BmSDK-AO` folder and double-click **`Install.bat`**.
+3. Extract `ArkhamOrigins-SplitScreen.zip`, open the `ArkhamOrigins-SplitScreen` folder and
    double-click **`Install.bat`**.
 4. Start the game, connect two controllers, and press **G** at the main menu to add player 2.
 
@@ -58,7 +61,7 @@ files described under "Reporting a problem" in the split-screen mod's README.
 | [`BmSDK-AO`](BmSDK-AO) | BmSDK for Arkham Origins: the files that go into the game, its installer, licences, an example script and the source code (`source`). |
 | [`ArkhamOrigins-SplitScreen`](ArkhamOrigins-SplitScreen) | The split-screen mod: its scripts and settings file, its installer, and the development log (`docs`). |
 
-The release zips contain exactly these two folders.
+The release zips contain exactly these two folders, one each.
 
 ## Credits
 
