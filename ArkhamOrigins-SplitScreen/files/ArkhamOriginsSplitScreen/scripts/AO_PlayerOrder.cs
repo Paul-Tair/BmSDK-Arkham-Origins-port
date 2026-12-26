@@ -44,6 +44,12 @@ using BmSDK.Engine;
 //   - The hook is installed only if the first 16 bytes at +0x407E80 are the expected ones. It reads
 //     raw pointers (players' controllers, saved every frame by OnTick); the number of swaps, and the
 //     name of one variable it put in order, are logged every 10 s while swaps happen.
+//
+// Version 3 (2.0, players 3 and 4): every rule above that put player 1 ahead of player 2 now covers all local
+// players. The level-script player variables and RGameRI.PlayerList get the players in player order (P1, P2,
+// P3, P4) in the places the players already hold in the list (other entries do not move); in
+// WorldInfo.ControllerList and WorldInfo.PawnList player 1's entry goes to the start if any other player's comes
+// before it. With two players this is exactly version 2.
 [Script]
 public class AO_PlayerOrder : Script
 {
@@ -65,13 +71,15 @@ public class AO_PlayerOrder : Script
     public delegate void UpdatePlayersListDelegate(IntPtr self);
 
     static UpdatePlayersListDelegate? s_updatePlayersList;
-    static IntPtr s_hookP1, s_hookP2; // players' controllers, set every frame on the game thread
+    // Version 3: the players' controllers in player order (up to 4), set every frame on the game thread
+    static readonly IntPtr[] s_hookPlayers = new IntPtr[4];
+    static int s_hookCount;
     static long s_listCalls, s_listSwaps, s_loggedCalls, s_loggedSwaps, s_nextHookReport;
     static string? s_swappedVariableName; // first variable put in order since the last report (named while it is in use)
 
     public override void Main()
     {
-        Debug.Log("AO_PlayerOrder v2: loaded (player 1 kept ahead of player 2 in the game's player, controller and character lists; level-script player variables list player 1 first)");
+        Debug.Log("AO_PlayerOrder v3: loaded (players kept in player order, P1 first, in the game's player list and level-script player variables; player 1 first in the controller and character lists; up to 4 players)");
         try
         {
             if (CodeMatches(UpdatePlayersListOffset, UpdatePlayersListBytes))
@@ -103,16 +111,15 @@ public class AO_PlayerOrder : Script
         return true;
     }
 
-    // The game's own list, then player 1's controller put before player 2's
+    // The game's own list, then the players' controllers put in player order (version 3: in the places they hold)
     static unsafe void UpdatePlayersListDetour(IntPtr self)
     {
         s_updatePlayersList!(self);
         try
         {
             s_listCalls++;
-            var p1 = s_hookP1;
-            var p2 = s_hookP2;
-            if (self == IntPtr.Zero || p1 == IntPtr.Zero || p2 == IntPtr.Zero)
+            var players = s_hookCount;
+            if (self == IntPtr.Zero || players < 2)
             {
                 return;
             }
@@ -122,27 +129,51 @@ public class AO_PlayerOrder : Script
             {
                 return;
             }
-            int i1 = -1, i2 = -1;
-            for (var i = 0; i < count; i++)
+            // Places held by players, and which player is in each (by player number)
+            Span<int> places = stackalloc int[4];
+            Span<int> who = stackalloc int[4];
+            var found = 0;
+            for (var i = 0; i < count && found < 4; i++)
             {
-                if (data[i] == p1)
+                for (var k = 0; k < players; k++)
                 {
-                    i1 = i;
-                }
-                else if (data[i] == p2)
-                {
-                    i2 = i;
+                    if (s_hookPlayers[k] != IntPtr.Zero && data[i] == s_hookPlayers[k])
+                    {
+                        places[found] = i;
+                        who[found] = k;
+                        found++;
+                        break;
+                    }
                 }
             }
-            if (i1 >= 0 && i2 >= 0 && i2 < i1)
+            var inOrder = true;
+            for (var f = 1; f < found; f++)
             {
-                data[i2] = p1;
-                data[i1] = p2;
-                s_listSwaps++;
-                if (s_swappedVariableName is null)
+                if (who[f] < who[f - 1])
                 {
-                    s_swappedVariableName = DescribeObject(self);
+                    inOrder = false;
                 }
+            }
+            if (found < 2 || inOrder)
+            {
+                return;
+            }
+            // Sort the player numbers and write them back into the same places
+            for (var a = 1; a < found; a++)
+            {
+                for (var b = a; b > 0 && who[b] < who[b - 1]; b--)
+                {
+                    (who[b], who[b - 1]) = (who[b - 1], who[b]);
+                }
+            }
+            for (var f = 0; f < found; f++)
+            {
+                data[places[f]] = s_hookPlayers[who[f]];
+            }
+            s_listSwaps++;
+            if (s_swappedVariableName is null)
+            {
+                s_swappedVariableName = DescribeObject(self);
             }
         }
         catch (Exception)
@@ -154,22 +185,21 @@ public class AO_PlayerOrder : Script
     // Every frame: the players' controllers for the hook; every 10 s: what the hook did
     static void UpdateHookPlayers()
     {
-        IntPtr p1 = IntPtr.Zero, p2 = IntPtr.Zero;
+        var count = 0;
         try
         {
             var players = Game.GetEngine().GamePlayers;
-            if (players.Count >= 2)
+            count = Math.Min(players.Count, 4);
+            for (var k = 0; k < 4; k++)
             {
-                p1 = players[0]?.Actor?.Ptr ?? IntPtr.Zero;
-                p2 = players[1]?.Actor?.Ptr ?? IntPtr.Zero;
+                s_hookPlayers[k] = k < count ? players[k]?.Actor?.Ptr ?? IntPtr.Zero : IntPtr.Zero;
             }
         }
         catch (Exception)
         {
-            p1 = p2 = IntPtr.Zero;
+            count = 0;
         }
-        s_hookP1 = p1;
-        s_hookP2 = p2;
+        s_hookCount = count >= 2 ? count : 0;
 
         var now = Environment.TickCount64;
         if (s_updatePlayersList is null || now < s_nextHookReport)
@@ -179,7 +209,7 @@ public class AO_PlayerOrder : Script
         s_nextHookReport = now + 10000;
         if (s_listSwaps != s_loggedSwaps)
         {
-            Log($"level-script player variables: {s_listCalls - s_loggedCalls} lists built in the last 10 s, {s_listSwaps - s_loggedSwaps} put in player order (player 2 had come first); {s_listSwaps} in all; one of them: {s_swappedVariableName ?? "?"}");
+            Log($"level-script player variables: {s_listCalls - s_loggedCalls} lists built in the last 10 s, {s_listSwaps - s_loggedSwaps} put in player order (another player had come before player 1 or players were out of order); {s_listSwaps} in all; one of them: {s_swappedVariableName ?? "?"}");
             s_loggedSwaps = s_listSwaps;
             s_swappedVariableName = null;
         }
@@ -237,19 +267,25 @@ public class AO_PlayerOrder : Script
             {
                 return;
             }
-            var c1 = players[0]?.Actor;
-            var c2 = players[1]?.Actor;
-            if (c1 is null || c2 is null)
+            // Version 3: every local player's controller, in player order
+            var controllers = new List<Controller>();
+            for (var k = 0; k < players.Count && k < 4; k++)
             {
-                return;
+                if (players[k]?.Actor is not { } c)
+                {
+                    return;
+                }
+                controllers.Add(c);
             }
-            FixPlayerList(c1.Pawn, c2.Pawn);
-            FixControllerList(world, c1, c2);
-            FixPawnList(world, c1.Pawn, c2.Pawn);
+            var pawns = controllers.Select(c => (Pawn?)c.Pawn).ToList();
+            FixPlayerList(pawns);
+            FixControllerList(world, controllers);
+            FixPawnList(world, pawns);
             if (!s_reportedCached && gi.CachedPC is { } cached)
             {
                 s_reportedCached = true;
-                Log($"the game's own controller (RGameInfo.CachedPC) is {(cached.Ptr == c1.Ptr ? "P1" : cached.Ptr == c2.Ptr ? "P2" : "another controller")}");
+                var index = controllers.FindIndex(c => c.Ptr == cached.Ptr);
+                Log($"the game's own controller (RGameInfo.CachedPC) is {(index >= 0 ? $"P{index + 1}" : "another controller")}");
             }
         }
         catch (Exception e)
@@ -258,15 +294,16 @@ public class AO_PlayerOrder : Script
         }
     }
 
-    // RGameRI.PlayerList: player 1's character before player 2's
-    static void FixPlayerList(Pawn? p1, Pawn? p2)
+    // RGameRI.PlayerList: the players' characters in player order, in the places they hold (version 3)
+    static void FixPlayerList(List<Pawn?> pawns)
     {
-        if (p1 is null || p2 is null || Game.GetGameRI() is not { } gri)
+        if (pawns.Any(p => p is null) || Game.GetGameRI() is not { } gri)
         {
             return;
         }
         var list = gri.PlayerList;
-        int i1 = -1, i2 = -1;
+        var places = new List<int>();
+        var who = new List<int>();
         for (var i = 0; i < list.Count; i++)
         {
             var entry = list[i];
@@ -274,108 +311,113 @@ public class AO_PlayerOrder : Script
             {
                 continue;
             }
-            if (entry.Ptr == p1.Ptr)
+            var k = pawns.FindIndex(p => p!.Ptr == entry.Ptr);
+            if (k >= 0)
             {
-                i1 = i;
-            }
-            else if (entry.Ptr == p2.Ptr)
-            {
-                i2 = i;
+                places.Add(i);
+                who.Add(k);
             }
         }
-        if (i1 < 0 || i2 < 0 || i1 < i2)
+        var sorted = who.OrderBy(k => k).ToList();
+        if (places.Count < 2 || who.SequenceEqual(sorted))
         {
             return;
         }
-        var before = DescribePlayerList(list, p1, p2);
-        var first = list[i2];
-        list[i2] = list[i1];
-        list[i1] = first;
-        Changed($"the game's player list (RGameRI.PlayerList): {before} -> {DescribePlayerList(list, p1, p2)}");
+        var before = DescribePlayerList(list, pawns);
+        var entries = sorted.Select(k => list[places[who.IndexOf(k)]]).ToList();
+        for (var f = 0; f < places.Count; f++)
+        {
+            list[places[f]] = entries[f];
+        }
+        Changed($"the game's player list (RGameRI.PlayerList): {before} -> {DescribePlayerList(list, pawns)}");
     }
 
-    static string DescribePlayerList(TArray<RPawnPlayerCombat> list, Pawn p1, Pawn p2)
+    static string DescribePlayerList(TArray<RPawnPlayerCombat> list, List<Pawn?> pawns)
     {
         var text = new StringBuilder("[");
         for (var i = 0; i < list.Count; i++)
         {
             var entry = list[i];
-            text.Append(i > 0 ? ", " : "").Append(entry is null ? "none" : entry.Ptr == p1.Ptr ? "P1" : entry.Ptr == p2.Ptr ? "P2" : "other");
+            var k = entry is null ? -1 : pawns.FindIndex(p => p is not null && p.Ptr == entry.Ptr);
+            text.Append(i > 0 ? ", " : "").Append(entry is null ? "none" : k >= 0 ? $"P{k + 1}" : "other");
         }
         return text.Append(']').ToString();
     }
 
-    // WorldInfo.ControllerList: if player 2's controller is reached first, player 1's goes to the start
-    static void FixControllerList(WorldInfo world, Controller c1, Controller c2)
+    // WorldInfo.ControllerList: if another player's controller is reached first, player 1's goes to the start
+    static void FixControllerList(WorldInfo world, List<Controller> controllers)
     {
+        var c1 = controllers[0];
         Controller? previous = null;
         Controller? previousOfP1 = null;
         var foundP1 = false;
-        var p2First = false;
+        var otherFirst = false;
         var steps = 0;
         for (var c = world.ControllerList; c is not null && steps < 4096; c = c.NextController, steps++)
         {
-            if (c.Ptr == c2.Ptr && !foundP1)
-            {
-                p2First = true;
-            }
             if (c.Ptr == c1.Ptr)
             {
                 foundP1 = true;
                 previousOfP1 = previous;
                 break;
             }
+            if (controllers.Any(o => o.Ptr == c.Ptr))
+            {
+                otherFirst = true;
+            }
             previous = c;
         }
-        if (!foundP1 || !p2First || previousOfP1 is null)
+        if (!foundP1 || !otherFirst || previousOfP1 is null)
         {
-            return; // player 1 not in the list, already ahead of player 2, or already first
+            return; // player 1 not in the list, already ahead of the other players, or already first
         }
-        var before = DescribeControllers(world, c1, c2);
+        var before = DescribeControllers(world, controllers);
         previousOfP1.NextController = c1.NextController!; // take player 1 out
         c1.NextController = world.ControllerList;          // and put him at the start
         world.ControllerList = c1;
-        Changed($"the game's controller list (WorldInfo.ControllerList): {before} -> {DescribeControllers(world, c1, c2)}");
+        Changed($"the game's controller list (WorldInfo.ControllerList): {before} -> {DescribeControllers(world, controllers)}");
     }
 
-    static string DescribeControllers(WorldInfo world, Controller c1, Controller c2)
+    static string DescribeControllers(WorldInfo world, List<Controller> controllers)
     {
         var text = new StringBuilder();
         var steps = 0;
         for (var c = world.ControllerList; c is not null && steps < 12; c = c.NextController, steps++)
         {
-            text.Append(steps > 0 ? ", " : "").Append(c.Ptr == c1.Ptr ? "P1" : c.Ptr == c2.Ptr ? "P2" : c is PlayerController ? "another player controller" : "AI");
+            var k = controllers.FindIndex(o => o.Ptr == c.Ptr);
+            text.Append(steps > 0 ? ", " : "").Append(k >= 0 ? $"P{k + 1}" : c is PlayerController ? "another player controller" : "AI");
         }
         return $"[{text}{(steps >= 12 ? ", ..." : "")}]";
     }
 
-    // WorldInfo.PawnList: if player 2's character is reached first, player 1's goes to the start
-    static void FixPawnList(WorldInfo world, Pawn? p1, Pawn? p2)
+    // WorldInfo.PawnList: if another player's character is reached first, player 1's goes to the start
+    static void FixPawnList(WorldInfo world, List<Pawn?> pawns)
     {
-        if (p1 is null || p2 is null)
+        var p1 = pawns[0];
+        if (p1 is null)
         {
             return;
         }
         Pawn? previous = null;
         Pawn? previousOfP1 = null;
         var foundP1 = false;
-        var p2First = false;
+        var otherFirst = false;
         var steps = 0;
         for (var p = world.PawnList; p is not null && steps < 8192; p = p.NextPawn, steps++)
         {
-            if (p.Ptr == p2.Ptr && !foundP1)
-            {
-                p2First = true;
-            }
             if (p.Ptr == p1.Ptr)
             {
                 foundP1 = true;
                 previousOfP1 = previous;
                 break;
             }
+            if (pawns.Any(o => o is not null && o.Ptr == p.Ptr))
+            {
+                otherFirst = true;
+            }
             previous = p;
         }
-        if (!foundP1 || !p2First || previousOfP1 is null)
+        if (!foundP1 || !otherFirst || previousOfP1 is null)
         {
             return;
         }
@@ -383,7 +425,7 @@ public class AO_PlayerOrder : Script
         previousOfP1.NextPawn = p1.NextPawn!;
         p1.NextPawn = world.PawnList;
         world.PawnList = p1;
-        Changed($"the game's character list (WorldInfo.PawnList): player 1's character was at position {position + 1}, after player 2's; now first");
+        Changed($"the game's character list (WorldInfo.PawnList): player 1's character was at position {position + 1}, after another player's; now first");
     }
 
     static void Changed(string text)

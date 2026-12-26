@@ -11,11 +11,25 @@ using BmSDK.GFxUI;
 // 2. About 8 seconds after a map starts, and whenever K is pressed, writes a description of each
 //    player's HUD to BmSDK.log. Player 2 has no HUD yet; this tells us exactly which parts player 1's
 //    HUD is built from in Origins, so player 2's can be built the same way next.
+//
+// Version 2 (for 2.0; test 3 of 2.0: with two players the cryptographic sequencer's screen covered the whole
+// screen instead of player 1's half). The sequencer's screen is a Flash movie, RPlayerController.MinigameMovie (an
+// RGFxMovieResonatorMinigame). RResonatorTuner.PowerOnScreen (BmGame.upk) makes it "world rendered": it is drawn
+// into a texture (RenderTexture = MinigameTexture) shown on the hologram above Batman's gauntlet (ScreenHologram
+// and ScreenHologramMesh on the tuner). With two players that hologram does not work and the movie ended up over
+// the whole screen. The Arkham City mod had the same problem and its fix was to draw the sequencer flat, over the
+// player's own part of the screen, with the hologram hidden; this does the same in Origins:
+//   - RGFxMovieResonatorMinigame.Init (called by PowerOnScreen before the movie starts) is redirected: with two or
+//     more players it first sets bWorldRendered = false and RenderTexture = none, then runs the game's own Init;
+//   - every frame, a flat sequencer screen gets its player's part of the screen (SetViewport, as for the HUD), and
+//     that player's tuner hologram (ScreenHologram, ScreenHologramMesh) is kept hidden while it is open.
+// With one player nothing changes: the game's own hologram is used.
 [Script]
 public class AO_HudFix : Script
 {
     static bool s_confined;
     static long s_describeAt;
+    static int s_sequencerLogs;
 
     public override void OnEnterGame()
     {
@@ -89,9 +103,52 @@ public class AO_HudFix : Script
             controller.HudMovieNew?.SetViewport(x, y, w, h);
             controller.HudMovieChallenge?.SetViewport(x, y, w, h);
             controller.HudMovieScore?.SetViewport(x, y, w, h);
+
+            // A flat sequencer screen (made flat by the Init redirect below) on this player's part, hologram hidden
+            if (controller.MinigameMovie is { bWorldRendered: false } minigame)
+            {
+                minigame.SetViewport(x, y, w, h);
+                if (split && (controller.Pawn as RPawnPlayer)?.ResonatorTuner is { } tuner)
+                {
+                    if (tuner.ScreenHologram is { HiddenGame: false } hologram)
+                    {
+                        hologram.SetHidden(true);
+                    }
+                    if (tuner.ScreenHologramMesh is { HiddenGame: false } hologramMesh)
+                    {
+                        hologramMesh.SetHidden(true);
+                    }
+                }
+            }
         }
 
         s_confined = split;
+    }
+
+    // The cryptographic sequencer's screen: flat instead of on the gauntlet hologram when there are two or more
+    // players (see the top of this file). The game's own Init then starts the movie.
+    [Redirect(typeof(RGFxMovieResonatorMinigame), nameof(RGFxMovieResonatorMinigame.Init))]
+    public static void ResonatorMinigameInitRedirect(RGFxMovieResonatorMinigame self, LocalPlayer LocPlay)
+    {
+        try
+        {
+            if (Game.GetEngine().GamePlayers.Count >= 2)
+            {
+                self.bWorldRendered = false;
+                self.RenderTexture = null!;
+                if (s_sequencerLogs < 20)
+                {
+                    s_sequencerLogs++;
+                    Debug.Log($"AO_HudFix: sequencer screen opened for {Name(LocPlay?.Actor)}: drawn flat on that player's part of the screen, gauntlet hologram hidden");
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            Debug.Log($"AO_HudFix: sequencer screen: could not make it flat: {e.Message}");
+        }
+
+        self.Init(LocPlay);
     }
 
     static void DescribeHuds()

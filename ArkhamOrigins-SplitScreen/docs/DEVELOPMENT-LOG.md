@@ -1,10 +1,11 @@
 > **About this file.** This is the raw development log of the Arkham Origins split-screen project,
 > kept while BmSDK-AO and the mod were made (it covers both). It names every script version and test,
 > including logging-only "probe" and test scripts that are not part of the release. The released scripts
-> are the 16 in `files/ArkhamOriginsSplitScreen/scripts`; each one's own header comment describes what it
+> are the 24 in `files/ArkhamOriginsSplitScreen/scripts`; each one's own header comment describes what it
 > does. Release history: 0.1.0 first release (with no settings, player 2 is Batman: AO_Robin 4.1);
 > 0.1.1 to 0.1.4 the "ghost image" fix for player 2's half (AO_PostFix, final version 5); 1.0.0 the same
-> scripts as 0.1.4, released as the full version.
+> scripts as 0.1.4, released as the full version; 1.1.0 the work called "2.0" in the entries below (up to
+> four players, the Split-screen options screen, more characters, challenge maps; the 2.0 tests).
 
 # BmSDK-AO: Arkham Origins changes (work in progress)
 
@@ -191,3 +192,263 @@ Two folders, in the user's Downloads, for GitHub (workspace copy: `/home/claude/
   unchanged since 0.1.0; version numbers set to 1.0.0 in both folders. AO_PerfTest, AO_FrameWatch and
   AO_RenderFix v3 (SkipExtraViews) stay test-only. Next: the user's full story + side-mission play-through
   with a second player; problems to be reported and fixed from the logs.
+- Repository (24 December): both folders pushed to the user's GitHub repository
+  Paul-Tair/BmSDK-Arkham-Origins-port with a front-page README; the session may not create releases, so the user
+  attaches BmSDK-AO.zip and ArkhamOrigins-SplitScreen.zip to a v1.0.0 release himself.
+- 2.0 test build 1 (26 December; installed in the game folder only, 1.0 copies of the changed scripts in
+  `BMGame\_SplitScreen-1.0-backup`; not yet run). User's list: no crime-scene scanner for player 1; combat slow
+  motion; player 2 not brought along through doors to the next room; H to remove player 2 at the main menu (player
+  2 stays after a challenge map); keep both players after leaving the story; player 1's half to look like player
+  2's. Findings from BmGame.upk: `RPlayerController.StartInvestigateMovie` returns at `IsSplitscreenPlayer()` (true
+  for every local player once there are two), so no RHudExtensionInvestigate and so no scanner (made by its
+  SetScannerVisible) - the bug the City mod fixed in SplitScreenInvestigation; all slow motion goes through
+  `RGameInfoBase.SetGameSpeed`; next-room doors play a walk-through animation on GetPC() in
+  `RLevelTransitionDoorBase.Entering` and set/clear `RPlayerController.bOpeningDoor` (only doors do), no
+  SetPlayerLocation; `RGameInfo.EndGame` removes every extra local player (story exits: FE_ExitToFrontend,
+  Game_ExitToFrontend), challenge exits do not call it. BmSDK-AO redirects cannot target state functions.
+  Changes: new AO_CrimeScene v1 (original first, then the skipped steps with 2+ players; F1), new AO_SlowMo v1
+  (SetGameSpeed passed as 1 with 2+ players; F11), AO_Travel v4 (follow when player 1's bOpeningDoor goes from set
+  to clear), AO_PostFix v6 (player 1's pass too), AO_SplitTest v5 (H at the main menu; EndGame redirect notes the
+  removed controllers, re-added with CreatePlayer 3 s after the main menu's map loads; H/O cancel). 18 scripts.
+- 2.0 test 1 (26 December): G then H at the main menu froze and crashed (BatmanOrigins.exe+0xA1E2CF, reading
+  0x34; log ends at "removing player 2 (at the main menu)..."). Cause: GameViewportClient.RemovePlayer clears
+  ViewportClient, then destroys the controller; PlayerController.Destroyed -> CleanupPawn -> Pawn.Died ->
+  Controller.PawnDied -> state Dead -> RPlayerController.Dead.BeginState -> native GetDeathCameraLocation
+  (+0x8A1830 -> +0xA1E230: Cast(PC.Player +0x36C)->ViewportClient(+0x54)->Viewport(+0x34)). EndGame is safe
+  because GameHasEnded puts every controller in RoundEnded first (GamePlayEndedState true); not copied, since its
+  BeginState turns off every pawn. Fix, AO_SplitTest v5b: UnPossess and Destroy the player's pawn before
+  RemovePlayer; O removed (user: H only).
+- 2.0 test 2 (26 December; logs_v2t2): H works (character detached, RemovePlayer True, repeatedly); doors to the
+  next room work (P2 placed beside P1 0.6 s after); scanner works for P1; story exit re-add worked (CreatePlayer(pad
+  1) at the main menu); SetGameSpeed requests (0.95-0.99 fade steps) kept at 1. Problems: (1) P2 in detective mode in
+  a crime scene got P1's case-file camera moves: RCrimeSceneBase.SetIsInCrimeScene puts any player in, and
+  SetScanModeActive starts the volume's single mCaseFileMove (TriggerSpecialMove(self)) for him. Fix AO_CrimeScene v2:
+  SetIsInCrimeScene(PC, true) skipped for players other than P1. (2) Copperhead (SteelMill_S2_Ch4) did not vanish and
+  respawn copies: her special attack (MCombatMove_CopperheadBossSpecialAttack, started from SpawnSpecialAttack when a
+  player strikes her below the phase threshold) poisons GetTargetPawn() = TargetPlayer, which AO_P2World's nearest
+  player rule had set to P2; the boss script otherwise uses GetPlayerPawn()/GetPC() = P1. (3) Deathstroke
+  (CargoShip_S1_Ch2b) left on the floor with health: during his beatdown P1 is frozen (BatmanPC.IgnoreMoveInput),
+  any player's hits count, and the finisher is spawned for P1 (MCombatMove_BatmanDSFinalBeatdown). Bosses register
+  only with P1 (SetCurrentBoss -> RPlayerController.CurrentBossPawn). Fix: new AO_Bosses v1 (boss TargetPlayer = P1
+  every frame unless OverrideTargetPawn; during P2's RPlayerControllerCombat.TryStrike the boss's
+  CannotBeTargettedByPlayer = P2's controller, cleared on return - left set, RPawnVillain.DamagedBy zeroes all
+  damage); AO_P2World v11 (current boss skipped by nearest player and sight help). 19 scripts.
+- 2.0 test 3 (26 December; logs_v2t3): two co-op Copperhead attempts and one solo run to the end, then a crash at
+  the bridge. AO_Bosses worked as written (boss targeted P1 throughout; P2 struck 58 times with the boss excluded)
+  but the fight still stalled: copies 0-20 spawned in co-op (the first special attack and its event 1 worked); the
+  copies after the second special attack (event 2: BeginDashAttack, dash phase) never came; in solo they did, at
+  about 68 s. Cause not yet known. Crash: BatmanOrigins.exe+0x79AF39 reading 0x228 = MDeformableSnowController's
+  final update (+0x79AE80) reading a None entry of DeformableSnowActors (+0x1C8); PlayerTick (+0x79DD50) skips its
+  clean-up on every 32nd frame (GFrameCounter & 0x1F == 0), while P2's levels were streaming in and out. User also
+  reported: sequencer screen over the whole screen (RResonatorTuner.PowerOnScreen makes MinigameMovie world rendered
+  onto the tuner's ScreenHologram; the City mod drew it flat with the hologram hidden); P2 has no grapple icon or
+  compass (P2's HUD built correctly at join: ModuleTargetsRB at side 0; the cause is not in the logs); the gauntlet
+  hologram in scripted scenes is not seen with two players (not in BmGame script; source unknown).
+- 2.0 test build 4 (26 December; installed, not yet run; 1.0 AO_HudFix in `_SplitScreen-1.0-backup`): AO_HudFix v2
+  (RGFxMovieResonatorMinigame.Init redirect: with 2+ players bWorldRendered = false, RenderTexture = none before the
+  game's Init; each frame a flat sequencer screen gets its player's viewport and the tuner hologram is hidden); new
+  AO_SnowFix v1 (detour on +0x79DD50, bytes checked: the game's own clean-up of DeformableSnowActors, and None
+  entries out of SortedAllocated, before every PlayerTick); new probes, logging only: AO_BossWatch v1 (player 1's
+  current boss, fields read by name through the class's property list: phase, special/dash flags, poison wait,
+  health, phase thresholds, combat move and state, behaviour state, special-attack state, copies standing, players'
+  level moves) and AO_SceneWatch v1 (each player's grapple-icon chain: HUD targets panel, gun, PC, grapple point,
+  icon stored, per 5 s; snapshot of P1's attachments, actors within 400 units and open Flash movies when P1 enters
+  cinematic mode and on J). 22 scripts.
+- 2.0 test 4 (26 December, user's report; logs not read): sequencer flat on P1's half works; no crash at the bridge;
+  P2's grapple icons and compass were visible this time (cause of the earlier miss unknown; AO_SceneWatch kept);
+  Copperhead and the gauntlet hologram not reached. A third G at the main menu added player 3 (G allows up to 4,
+  MaxPlayers = 4), but only two players are supported so far: no view for him, the two halves stretched, no
+  detective-mode skeleton. User asked for a controller-swap key on [. AO_SplitTest v5c: [ rotates
+  LocalPlayer.ControllerId (P1's to P2, ..., the last player's to P1) by writing the field directly, as the engine's
+  SSSwapControllers debug command does (LocalPlayer.SetControllerId also re-registers online and profile
+  delegates); held buttons released with PlayerInput.ResetInput; G adds the lowest unused controller number. No
+  swap key existed before. Origins scripts read ControllerId for profile settings, achievements and DLC lists
+  (RPlayerController.GetCachedPlayerProfile, UnlockAchievement, ...), so those follow the controller after a swap.
+- 2.0 test 5 (26 December, user's report): the [ swap works. With a third player (controller moved to him with
+  [): he could move and use some gadgets, but his camera did not turn; his view was not drawn (the two-player
+  layout, eSST_2P_HORIZONTAL, has places for two views: LayoutPlayers gave player 3 size 0). User asked for
+  everything done for player 2 to work for players 3 and 4.
+- 2.0 test build 6, players 3 and 4 (26 December; installed, not yet run; the replaced copies are in
+  `BMGame\_SplitScreen-2.0-before-4p-backup`). Engine.upk's GameViewportClient.SplitscreenInfo has all six layouts
+  (3P_FAVOR_TOP: P1 top half, P2/P3 bottom quarters; 4P: quarters), and RPlayerController.ActualPause reads
+  player 1's entry of the current type (size 0 = no pause). Changes: AO_SplitTest v6 (3P_FAVOR_TOP and 4P, each
+  view narrowed to 16:9 in its place; each player's RGrappleGun.LocalPlayerId set from his place every 0.5 s,
+  P1 LGP_Player1, others LGP_Player2 - the game's GivenTo takes Min(ControllerId, 1), so after a [ swap a
+  respawned player 1 could share player 2's number; the game has only two numbers, so players 2-4 share one;
+  look-input check lines for players 2-4), AO_P2World v12 (stasis, sight help, nearest player, [near Pn] lines for
+  every extra player), AO_Streaming v14 (the union of every extra player's level-box levels), AO_Travel v5 (each
+  extra player held and placed on his own, T/Y move everyone, different spots), AO_Detective v9 (overlays, nearest
+  player for the x-ray fade, visibility, switch-off and highlight comparison for up to 4), AO_Health v6 (refills
+  mirrored to every other player, armour rules for players 2-4), AO_PlayerOrder v3 (all players in order in the
+  level-script player lists and RGameRI.PlayerList, P1 first in the controller and pawn lists),
+  AO_Interrogation v1.1 (state lines for 4). Already general: AO_P2Hud (every extra player), AO_HudFix,
+  AO_RenderFix (every extra view), AO_PostFix, AO_CrimeScene, AO_Bosses, AO_SlowMo, AO_SnowFix. Not changed:
+  players 3 and 4 are Batman (AO_Robin only sets player 2's character). Known from the game's script: the gadget
+  selector's Tick needs PlayerCharacters[GetMultiplayerIndex()] (NetPlayerIndex: 2 and 3 for players 3 and 4,
+  empty slots), which AO_P2Hud's ChangeState(GSS_Closed) already covers, as for a Batman player 2. 22 scripts.
+- 2.0 test 6 (26 December; logs_v2t6): four players worked in story mode, each through the [ swap: own HUD,
+  detective mode, refills, thugs targeting them, gliding, own areas loaded. The look check confirmed player 3's
+  camera turned (up to 175 degrees in 5 s, ignore look input 0) once he had a view. Frame rate with four players:
+  about 45-52 fps together, 33-40 fps with all four in different districts (AO_Streaming's own share about 0.7 ms
+  a frame; AO_P2World under 0.02 ms). With exactly three players every screen, the main menu too, was black with
+  only the HUDs drawn. Layout logged: P1 1067x600 at 427,0; P2 960x600 at 0,600; P3 960x600 at 960,600.
+  Cause (disassembly): GameViewportClient::Draw (FViewportClient vtable 0x16C8738, slot 2, +0x7D5FB0) sums the
+  views' areas and compares the sum with the rectangle around them (+0x7D717F imul / cmp / jne +0x7D73C8); when
+  they differ it draws a black tile (FLinearColor::Black, 0x17C07C4) over the whole viewport after the views.
+  Two equal stacked views and four quarters fill their rectangle; three with a narrowed top view do not.
+- 2.0 test build 7 (26 December): AO_SplitTest v6b: the jne at VA 0x7D7186 was to be made a 6-byte
+  nop (only if the 23 bytes from VA 0x7D7175 are the expected ones; NOTE the disassembly addresses above are VAs,
+  image offset = VA - 0x400000; v6b passed the VA as an offset, so the check failed and nothing was patched), so the engine's other branch clears only the strips
+  outside the rectangle; GameViewportClient.PostRender is redirected to paint black every grid cell inside the
+  screen that no view covers (DrawRect with DefaultTexture, DrawColor black, restored), before the game's own
+  PostRender. With 1, 2 or 4 players the views cover their rectangle and nothing is painted.
+- 2.0 test 7 (26 December; logs_v2t7): three players still black (log: "view-clearing code at +0x7D7175 is not what
+  this script expects - not changed": the VA was used as an image offset). New: at the main menu with three players
+  the old menu screens stayed on the screen under the new ones (nothing cleared the screen); not explained, the
+  only change from v6 that ran was the GameViewportClient.PostRender redirect (calling the original).
+- 2.0 test build 8 (26 December; installed, not yet run): AO_SplitTest v6c = v6 plus: no engine patch and no
+  PostRender redirect (v6b removed); with three players player 1's top view keeps the full width
+  (eSST_3P_FAVOR_TOP as the game has it: the three views fill the screen); aspect fix as in the Arkham City mod's
+  SplitScreenAspect (commit 428fd6b): CalcSceneView (VA 0x7D46E6) uses the window's aspect unless
+  PlayerCamera.bConstrainAspectRatio (+0x1D4 bit 2), then ConstrainedAspectRatio (+0x1DC), and letterboxes only
+  if that differs from the view by more than 0.01 (VA 0x665750, constant 0x1405644); so a view whose shape is more
+  than 25% off the window's gets constrain + its own shape and a Hor+ field of view (tan(fov/2) x aspect /
+  window aspect), written after R3rdPersonCamera.UpdateCamera and every frame, restored when no longer needed.
+- 2.0 test 8 (26 December; logs_v2t8, AO_SplitTest v6c): three players no longer black. Player 1's full-width
+  top view looked stretched at the sides (field of view widened 29.4 -> 55.4 at the main menu; there the write did not
+  stick, the top view was zoomed). Main menu with three players: old menu screens still stay under new ones (save
+  select under the story menu), so the cause was not v6b's PostRender redirect.
+- 2.0 test build 9 (26 December; installed, not yet run): AO_SplitTest v6d: v6c's camera-shape fix removed. With three
+  players player 1's view = player 2's width, centred (960x600 at 480,0 on 1920x1200). While the views leave gaps
+  the jne at offset 0x3D7186 (VA 0x7D7186) is made a 6-byte nop (only if the 23 bytes from offset 0x3D7175 match),
+  put back when they fill the screen; gaps (and letterbox bars of constrained cameras) painted black in a
+  GameViewportClient.PostRender redirect. Main menu: eSST_NONE whatever the player count (from IsFrontend until
+  GameSessionEnded), plus a "Split-screen: N players" line at the bottom right (Canvas.DrawText, medium font).
+- 2.0 test 9 (26 December; logs_v2t9, v6d): three-player screens right (P1 960x600 centred, jump switched off and
+  back on as logged, 2 gaps painted); main menu single view and the player-count line work; old menu screens still
+  stay under new ones with three players.
+- Cause found (Frontend.upk scripts, dump_Frontend.txt): RSeqAct_GFxMovieUI.Activated opens each menu screen for
+  every RPlayerController with IsPrimaryLocalPlayer(); RPlayerController.IsPrimaryLocalPlayer is false only for
+  split-screen index 1, so P3 (and P4) each get their own copy of every screen, rendered into the same texture
+  (RTM_AlphaComposite); only P1's copy closes. The game also uses IsPrimaryLocalPlayer in play (InitStandardHUD,
+  CreateBaseHud, boss HUD extension, challenge HUD, OpenLevelUpOrMap...).
+- 2.0 test build 10 (26 December; installed, not yet run): AO_SplitTest v6e: IsPrimaryLocalPlayer redirect: false
+  for every player after P1 at the main menu only (IsFrontend); the game's answer everywhere else.
+- Next request: a settings entry at the main menu to choose each player's character. Found so far: the Options menu's
+  buttons are added in script (RGFxMovieUI_OptionsMenu.Init: AddGridItem(id, icon name, package, display ref, ...);
+  OnClicked switch on the id -> TransitionForwards("FE_Options...")).
+- 2.0 test 10 (26 December): main menu fixed (user: "working beautifully", Options opened several times).
+- Character menu, design: user chose players 2-4 with Robin for anyone; player 1 keeps the game's own suit pick.
+  Found: Options buttons come from RGFxMovieUI_OptionsMenu.Init (AddGridItem); a non-empty label is shown as is
+  (ListWrapper: ItemName.text = ButtonStringRefs[i]); FrontEndIcons.Options_Player is an unused icon. The PC Game
+  options screen (FE_OptionsGame, sprite Screen_PC) has 8 rs.ui.ListItem rows (UI_ListItem.swf in BmGame.upk):
+  Label.text = LabelName; Names = NamesString.split(",") each "$UI."+name; State; value from
+  ExternalInterface Get<GameVariable>(bPlayer2), change -> Set<GameVariable>(bPlayer2, State), default from
+  GetDefault<GameVariable>; navigation in Screen.InputArray[id] = {object, up, down, left, right, flags}; the
+  title is an unnamed text field "$GFxUI.Titles.OptionsGame"; the description line is
+  SetToolTip("ToolTip." + GameVariable) -> FrontMostMovie.SetToolTip.
+- 2.0 test build 11 (26 December; installed, not yet run): AO_CharacterMenu v1 (new): Options button 7
+  SPLIT-SCREEN opens FE_OptionsGame marked as its screen; rows InvertLook/InvertRotation = P2 character/suit,
+  InvertGlide/InvertBatarang = P3, CameraAssist/Hints = P4 (Get/Set/GetDefault redirects only on that screen),
+  Vibration and Brightness hidden, InputArray 6.down = 1 / 1.up = 6, title searched as instanceN; on close
+  writes mod.toml (players block only, mod.toml.bak kept once). Offered: Batman, Robin, Deathstroke if installed,
+  plus any character already in mod.toml. AO_Robin v5: players 2-4, slots 1-3, mod.toml players list in order
+  P2, P3, P4 (missing = Batman Std); ReadPlayers/WritePlayers/InstalledCharacters public. AO_RobinCombat v5b:
+  Robin's enemy sets prepared when slot 1, 2 or 3 holds Robin. Backups in BMGame\_SplitScreen-2.0-before-characters-backup.
+- 2.0 test 11 (26 December; logs_v2t11): Options entry read "?INT?GFxUI.Menus.Options_Player?" (the list uses
+  NameBaseRef + icon name, not ButtonStringRefs); rows kept the old labels (visible label is Label.Text.text, set
+  from LabelName); title not found (TranslateString gave the key back). Saving worked (mod.toml: Robin Alt,
+  Deathstroke std, Batman EarthTwo); in the story P2 Robin, P3 Deathstroke, P4 Batman Earth-2 in an A-pose (suit put
+  on by ApplyMeshData not in play right after the spawn); laggy; crash leaving the story: ACCESS_VIOLATION in
+  MSVCR100 memcpy (writing 0x9A120A60) under a LocalPlayer function at VA 0x7D3870 reached from
+  GameViewportClient::Draw - cause not found. DarkSheep's Play As The Joker = Playable_Cash2 (suits Std, Suit,
+  RedHood; names in Cash2*.int [CharSelect] Name=); Initiation DLC (DLC\237619) = Playable_NinjaBruce (Std, Vigilante).
+- 2.0 test build 12 (26 December; installed, not yet run): AO_CharacterMenu v2 (entry renamed in
+  TheScreen.MenuTween.Menu.sl._dataProvider + invalidateData; LabelName + Label.Text.text; title via
+  Localize("Titles","OptionsGame","GFxUI"); Joker and Bruce Wayne (Initiation) offered; suit names from the mods'
+  .int files). AO_Robin v5a: suit put on inside SetupPlayerMesh (PreBeginPlay, or in play) with the player's own
+  mesh when GetPlayerConfig would pick another slot's; no ApplyMeshData after the spawn.
+- 2.0 test 12 (26 December; logs_v2t12): Options entry, rows, title and characters all right; P2 Robin, P3
+  Deathstroke, P4 Joker (MPawnPlayerJokerChallenge, acronym JK). P3/P4 gadget icons were question marks (the game
+  builds their HUDs itself, so AO_P2Hud never set their icon set). Deathstroke/Joker use Batman's paired moves
+  (e.g. the pipe weapon-break). Crash in a fight as the Joker right after MCombatMove_JokerFloorTakedown:
+  ACCESS_VIOLATION +0x9D530C reading 0x378 = wander-point check (+0x9D52D0, RWanderPoint vtable 0x3F4) reading the
+  character's AIController (+0x53C) -> +0x378 with no check; called from the character's native +0x9BE090 (exec
+  +0x899DA0, vtable 0x818) looping GRI.WanderPoints for itself. The player's Joker has no AIController.
+- 2.0 test build 13 (26 December; installed, not yet run): AO_AIFix v1 (new): detour on +0x9D52D0, answers 0 for a
+  character with no AIController. AO_P2Hud v6: game-made HUDs of extra players whose acronym differs from P1's get
+  "Icons_" + acronym. AO_RobinCombat v5c: logs each enemy class's whole paired-animation list once (for
+  Deathstroke/Joker moves next).
+- 2.0 test 13 (26 December; logs_v2t13): no Joker crash in fights (AO_AIFix), P3/P4 gadget icons right. Crash
+  when P1 left the story for the main menu: ACCESS_VIOLATION +0x877E52 writing 0x014AF2FC inside the game's memory
+  allocator (heap damage). Cause found in AO_CharacterMenu v2: its SetToolTip redirect passed the caller's own text
+  to RGFxMovie.SetToolTip, whose script does `if (Text ~= "ToolTip.") Text = ""` (frees that text); the caller
+  then freed it again. Deathstroke's detective mode: enemies glowed but had no skeleton (survey: "skeleton none"
+  whenever P3's Deathstroke was in detective mode, "shown" for P1 Batman and P4 Joker): the enemies' C++
+  SetInXrayMode (+0x9D3950) makes the skeleton only if !(GRI.bIsDeathStrokePlayer || GRI.bIsNinjaBrucePlayer)
+  (+0x9D3FEE, test GRI+0x22C, 0xC00000), and MDeathStrokeForensicsDevice.SetForensicsRenderType
+  (Playable_DeathStroke_SF.upk) sets bIsDeathStrokePlayer whenever his detective mode goes on. Knockout effect:
+  MExperienceSystem.SpawnXPSequence uses mPlayerController.CombatPawn.GetXpSequenceClass; mPlayerController is
+  set by every RPlayerController.PostBeginPlay, so it is the last player to join (P4, the Joker:
+  MPawnPlayerJokerChallenge answers BmScript.MJkXpSequence = cards; MPawnPlayerDeathStroke answers MDKXpSequence;
+  Batman RXPSequence = bats). The enemy keeps its knocker in RPawnVillain.SavedKiller. Paired-animation lists
+  logged: Deathstroke DK_ (Anim_DeathStroke_TG*_Com in CookedPCConsole), Joker JK_ (Anim_Joker_TG/TGKnife/TGShield
+  _Com, CookedPCConsole), NinjaBruce NB_ (DLC\237619), Bruce_Wayne BW_ (Anim_Bruce_Thug_Combat).
+- 2.0 test build 14 (26 December; installed, not yet run): AO_CharacterMenu v3: the game's SetToolTip gets a
+  copy of the text (no double free). AO_KnockoutFX v1 (new): for each SpawnXPSequence call only, the experience
+  system's player is the one who earned the XP (SavedKiller, else LastHitBy, else the pawn's own controller, else
+  the nearest player), then put back. AO_Detective v10: with 2+ players, GRI.bIsDeathStrokePlayer and
+  bIsNinjaBrucePlayer are cleared right after RForensicsDevice.SetForensicsRenderType, so enemies keep their x-ray
+  skeletons. AO_RobinCombat v6: per-character (by CharacterAcronym) pairs, properties and aerial/beatdown
+  following, for RB/DK/JK/NB (entries found by the acronym token in their player sets), each character's
+  packages loaded early in the map between frames; only while P1 is Batman. Backups in
+  BMGame\_SplitScreen-2.0-before-build14-backup.
+- 2.0 test 14 (26 December; logs_v2t14): no crash leaving the story; Deathstroke sees skeletons; Batman/Robin
+  bats, Joker cards. AO_KnockoutFX picked the right player each time; Deathstroke's own effect
+  (MPawnPlayerDeathStroke.GetXpSequenceClass = MDKXpSequence: MCrowdSpawner_XPDollarBills, agent mesh
+  PFX_DLC_DS_MoneyBill, plus VFX_DeathStroke_Death_01) looked like cards to the user. Challenge maps show no
+  knockout effect for anyone (SpawnXPSequence returns in challenge mode). User chose to keep Deathstroke's dollar
+  bills. Combat: Deathstroke got his own unarmed pairs and aerial/beatdown sets; his weapon packages (and Robin's
+  shield, the Joker's knife) loaded early but were "loaded, but none of its sets were found" when an enemy asked
+  later - freed by garbage collection (nothing referenced them). Joker's sets are already in memory from the mod
+  (packages Anim_Joker_*_Com_CMDS).
+- 2.0 test build 15 (26 December; installed, not yet run): AO_RobinCombat v6a: all sets of a package it loads are
+  rooted at once (kept for the session, so later maps need no loading); a failed package is retried next map;
+  catch-up: when a character's pairs become ready, players of that character get RemovePairedAnimset(Batman's
+  set) and AddPairedAnimset(own pair) as often as Batman's was held. Backup in
+  BMGame\_SplitScreen-2.0-before-build15-backup.
+- 2.0 test 15 (26 December; logs_v2t15): all characters' moves look right (user). Initiation Bruce (P2,
+  MPawnPlayerNinjaBruce, acronym NB) played in the story: own pairs given (pipe etc.), his detective mode sets
+  bIsNinjaBrucePlayer (cleared by AO_Detective). One short stop (about 1 s) when his quick-fire grapple (zip kick)
+  hit a thug picking up a rifle (RPawnVillainOutcast_8: ZipKicked + CombatRifle, 1217 units away; followed by
+  his ground takedown on it). No error and no game pause in the log then (fps lines: no pause of 250 ms or
+  more); his ballistic armour fell 100 -> 52 in the 3 s before (he was being shot). Not traced further.
+- 2.0 build 16 (26 December; installed): AO_CharacterMenu v3a: the character row's description no longer says
+  Deathstroke, the Joker and Bruce Wayne are untested. Backup in BMGame\_SplitScreen-2.0-before-build16-backup.
+- Challenge maps (user, earlier tests): at the start (after pressing start) and at each new round of a combat
+  map, player 2 was stuck until T. Likely cause: AO_Travel's holds (door/start-point follow, far-jump hold) waiting
+  for player 1 to "arrive"; T ends every hold. Score: shown on player 2's part of the screen only and only one
+  player's moves counted. Read: each RPlayerControllerCombat has its own CombatScore (AddScore); the challenge
+  screen (RSeqAct_GFxMovieChallengeHUD) is opened for each IsPrimaryLocalPlayer() controller (all but player 2)
+  and turns its automatic score display off; RSeqAct_CombatChallengeWave input 0 = round start, input 1 = round
+  end (bonuses via AddScore). User chose one team score.
+- 2.0 test build 17 (26 December; installed, not yet run): AO_Travel v6: in challenge maps (GameMode
+  EGM_Challenge) no holds; when the game places/moves player 1 or characters are new, everyone is moved next to
+  player 1 0.8-1 s later; at each combat round start (RSeqAct_CombatChallengeWave.Activated, input 0) 1.5 s later.
+  AO_ChallengeScore v1 (new): in challenge maps with 2+ players, AddScore of players 2-4 goes to player 1's
+  controller; every other controller's CombatScore/PRI.Score mirrored, display refreshed with SetScoreOnHud if its
+  automatic display is on; logs scores and each player's score screens. Backup in
+  BMGame\_SplitScreen-2.0-before-build17-backup.
+- 2.0 test 17 (26 December; logs_v2t17, challenge map, two players): no crash. AO_Travel v6 moved player 2 next
+  to player 1 at the map start and 1.5 s after each round start (rounds 1-4); no holds. AO_ChallengeScore: player 2's
+  points (500 in one round) went into the team score and both controllers showed the same score; player 1 has the
+  challenge screen and the score screen, player 2 a score screen (the game gives him no challenge screen). Finding,
+  not changed before the release: at a round end the game refills player 1 with RestoreHealthAndArmour(0), and
+  AO_Health only mirrors a refill when HealthToRecover > 0, so player 2's armour was topped up later by the fallback
+  (10-31 s after). Possible fix: `>= 0` in AO_Health's RestoreRedirect.
+- Release 1.1.0 of the split-screen mod (26 December): the "2.0" work released as 1.1.0. 24 scripts (all installed
+  scripts except the logging-only AO_SceneWatch and AO_BossWatch; no other script refers to them); default mod.toml
+  lists players 2-4 as Batman Std. BmSDK-AO unchanged (the game's dinput8.dll, BmSDK.Host.asi and sdk\BmSDK.dll are
+  byte for byte the 1.0.0 release's, and its install record lists the same 289 files), so it stays 1.0.0. Also a
+  "Nexus version" of each package without Install.bat/Uninstall.bat/installer scripts (Nexus quarantined the 1.0
+  uploads; the mod package holds nothing executable but its .bat/.ps1), laid out to be copied into the game folder.

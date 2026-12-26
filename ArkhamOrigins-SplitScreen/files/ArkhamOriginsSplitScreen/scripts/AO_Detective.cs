@@ -139,11 +139,25 @@ using Vec3 = System.Numerics.Vector3;
 // without this script (tests 31-33); after test 49 it was pressed by mistake at the main menu and left the
 // script off for a whole session (no green player skeletons, enemies near player 2 not shown). The script is
 // now always on; nothing else changed. (The note on F1 above describes versions up to 7.)
+//
+// Version 9 (2.0, players 3 and 4): every part above that was written for "both players" now covers all local
+// players (up to 4): each player gets the green skeleton and see-through skin (everyone sees everyone's); the
+// game's dark x-ray silhouettes are hidden on all of them; an enemy's x-ray fade is worked out from whichever
+// player is nearest to it (the game's main controller, RGameInfo.CachedPC, is that player's for the one call);
+// an enemy counts as visible for x-ray when any extra player is within its visibility distance; a player outside
+// detective mode does not switch off the highlights while any other player is in detective mode; when player 1
+// and another player are both in detective mode and some listed actor answers differently for them, only player
+// 1's highlight update runs (as with two). In the counts that are logged every 5 s, "P2" now means players 2-4.
+//
+// Version 10 (test 13: in Deathstroke's detective mode the enemies glowed but had no skeleton): see
+// SetForensicsRenderTypeRedirect. Deathstroke's own device switches the enemies' skeletons off for everyone
+// (GRI.bIsDeathStrokePlayer); with two or more players that flag is cleared again, so the skeletons stay.
 [Script]
 public class AO_Detective : Script
 {
     const int PollMs = 250;
     const int LogLimit = 700;
+    const int MaxPlayers = 4;
     const string SkeletonMeshPath = "Skeletons.Mesh.Joker_Thug_Skeleton_Skin";
     const string SkinMaterialPath = "VFX_Forensics.xray.xraySkin_general_INST";
     const string SkinMasterPath = "VFX_Forensics.xray.xraySkin_MASTER";
@@ -157,7 +171,7 @@ public class AO_Detective : Script
 
     public override void Main()
     {
-        Debug.Log("AO_Detective v8: loaded (detective-mode highlights such as vantage points with two players; detective mode with two players: both players are shown as green skeletons with a see-through green skin in detective-mode views, the characters themselves and their dark silhouettes left out there; one player leaving detective mode does not switch off the other's; enemies' x-ray fade and visibility worked out from the nearer player; vantage-point and component logging)");
+        Debug.Log("AO_Detective v10: loaded (up to 4 players; enemies keep their x-ray skeletons when Deathstroke or Bruce Wayne uses detective mode; detective-mode highlights such as vantage points with several players; detective mode with several players: every player is shown as a green skeleton with a see-through green skin in detective-mode views, the characters themselves and their dark silhouettes left out there; one player leaving detective mode does not switch off the other's; enemies' x-ray fade and visibility worked out from the nearer player; vantage-point and component logging)");
         InstallHooks();
     }
 
@@ -266,12 +280,12 @@ public class AO_Detective : Script
     static MaterialInstanceConstant? s_boneGreen, s_skinGreen;
     static long s_nextMeshSearch;
     static bool s_reportedNoMesh;
-    static readonly long[] s_xraySince = new long[2]; // when each player last turned x-ray on (0 = off)
+    static readonly long[] s_xraySince = new long[MaxPlayers]; // when each player last turned x-ray on (0 = off)
 
     static void UpdateOverlays(long now)
     {
         var players = Game.GetEngine().GamePlayers;
-        for (var i = 0; i < 2; i++)
+        for (var i = 0; i < MaxPlayers; i++)
         {
             var on = i < players.Count && players[i].IsXrayEnabled;
             if (!on)
@@ -287,7 +301,7 @@ public class AO_Detective : Script
         {
             if (s_overlays.Count > 0)
             {
-                RemoveAllOverlays(); // player 2 left
+                RemoveAllOverlays(); // the other players left
             }
             return; // alone: nothing to find
         }
@@ -330,7 +344,7 @@ public class AO_Detective : Script
             }
         }
 
-        for (var i = 0; i < players.Count && i < 2; i++)
+        for (var i = 0; i < players.Count && i < MaxPlayers; i++)
         {
             var controller = players[i].Actor;
             var pawn = controller?.Pawn;
@@ -603,7 +617,7 @@ public class AO_Detective : Script
         }
         foreach (var overlay in s_overlays.Values)
         {
-            if (overlay.Player >= 2 || s_playerPawns[overlay.Player] != overlay.Pawn.Ptr || !overlay.Pawn.IsValid)
+            if (overlay.Player >= MaxPlayers || s_playerPawns[overlay.Player] != overlay.Pawn.Ptr || !overlay.Pawn.IsValid)
             {
                 continue;
             }
@@ -1029,6 +1043,48 @@ public class AO_Detective : Script
     static long s_keepFlagsUntil;
     static int s_flagFixes;
 
+    // Version 10: enemies' x-ray skeletons with Deathstroke (and the Initiation DLC's Bruce Wayne) in the game.
+    // Read in the game's code: when an enemy is switched into the x-ray look (RBMPawnAIAnim.SetInXrayMode, C++,
+    // BatmanOrigins.exe + 0x9D3950), its see-through skeleton (SkeletonMesh, made from XraySkeleton) is made only
+    // if neither GRI.bIsDeathStrokePlayer nor GRI.bIsNinjaBrucePlayer is set (+ 0x9D3FEE: test GRI+0x22C,
+    // 0xC00000). Deathstroke's forensics device (MDeathStrokeForensicsDevice, in Playable_DeathStroke_SF.upk) sets
+    // bIsDeathStrokePlayer in its SetForensicsRenderType whenever his detective mode goes on, before the enemies
+    // are switched: his own Challenge-mode vision has no skeletons. With several players the skeleton is one
+    // object per enemy, seen in every player's detective-mode view, so Deathstroke entering detective mode first
+    // also took the skeletons away from Batman, Robin and the Joker (test 13: "skeleton none" whenever player 3's
+    // Deathstroke was in detective mode, "skeleton shown" for player 1's Batman and player 4's Joker). Now, with
+    // two or more players, both flags are cleared right after the game's SetForensicsRenderType (Deathstroke's own
+    // version calls it after setting his flag), so every enemy gets its skeleton. Nothing else reads the flags
+    // (BmGame and the Deathstroke and Joker packages checked). With one player nothing changes.
+    [Redirect(typeof(RForensicsDevice), nameof(RForensicsDevice.SetForensicsRenderType))]
+    public static void SetForensicsRenderTypeRedirect(RForensicsDevice self, bool On)
+    {
+        self.SetForensicsRenderType(On);
+        try
+        {
+            if (!On || Game.GetEngine().GamePlayers.Count < 2 || Game.GetGameRI() is not { } gri)
+            {
+                return;
+            }
+            if (gri.bIsDeathStrokePlayer || gri.bIsNinjaBrucePlayer)
+            {
+                var which = gri.bIsDeathStrokePlayer ? "bIsDeathStrokePlayer" : "bIsNinjaBrucePlayer";
+                gri.bIsDeathStrokePlayer = false;
+                gri.bIsNinjaBrucePlayer = false;
+                if (s_skeletonFlagFixes++ < 10)
+                {
+                    Log($"skeletons: P{OwnerOf(self)}'s detective mode set {which}, which stops enemies' x-ray skeletons for every player; cleared ({s_skeletonFlagFixes} so far)");
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            Log($"skeletons: check failed: {e.Message}");
+        }
+    }
+
+    static int s_skeletonFlagFixes;
+
     [Redirect(typeof(RForensicsDevice), nameof(RForensicsDevice.RestoreMaterialsForXray))]
     public static void RestoreMaterialsRedirect(RForensicsDevice self, bool force_swap)
     {
@@ -1112,7 +1168,10 @@ public class AO_Detective : Script
 
     // Set on the game thread every frame (OnTick); the hooked functions run on the same thread
     static bool s_hooksActive;
-    static IntPtr s_p1Controller, s_p2Controller;
+    static IntPtr s_p1Controller;
+    // Version 9: every local player's controller (index = player number - 1) and how many there are, for the hooks
+    static readonly IntPtr[] s_hookControllers = new IntPtr[MaxPlayers];
+    static int s_hookCount;
     static long s_fadeSwaps, s_extraSeen;
 
     static unsafe void InstallHooks()
@@ -1168,32 +1227,35 @@ public class AO_Detective : Script
         return true;
     }
 
-    static readonly IntPtr[] s_playerPawns = new IntPtr[2]; // each player's current pawn (for part 1)
-    static readonly IntPtr[] s_playerControllers = new IntPtr[2]; // each player's controller (for part 5)
+    static readonly IntPtr[] s_playerPawns = new IntPtr[MaxPlayers]; // each player's current pawn (for part 1)
+    static readonly IntPtr[] s_playerControllers = new IntPtr[MaxPlayers]; // each player's controller (for part 5)
 
     static void UpdateHookPlayers()
     {
-        IntPtr p1 = IntPtr.Zero, p2 = IntPtr.Zero;
         var active = false;
-        s_playerPawns[0] = IntPtr.Zero;
-        s_playerPawns[1] = IntPtr.Zero;
-        s_playerControllers[0] = IntPtr.Zero;
-        s_playerControllers[1] = IntPtr.Zero;
+        var count = 0;
+        Array.Clear(s_playerPawns);
+        Array.Clear(s_playerControllers);
+        Array.Clear(s_hookControllers);
         try
         {
             if (s_enabled && s_inMap)
             {
                 var players = Game.GetEngine().GamePlayers;
-                for (var i = 0; i < players.Count && i < 2; i++)
+                count = Math.Min(players.Count, MaxPlayers);
+                for (var i = 0; i < count; i++)
                 {
                     s_playerPawns[i] = players[i].Actor?.Pawn?.Ptr ?? IntPtr.Zero;
                     s_playerControllers[i] = players[i].Actor?.Ptr ?? IntPtr.Zero;
+                    s_hookControllers[i] = s_playerControllers[i];
                 }
-                if (players.Count >= 2 && (s_xrayFade is not null || s_canBeSeen is not null))
+                if (count >= 2 && (s_xrayFade is not null || s_canBeSeen is not null))
                 {
-                    p1 = players[0].Actor?.Ptr ?? IntPtr.Zero;
-                    p2 = players[1].Actor?.Ptr ?? IntPtr.Zero;
-                    active = p1 != IntPtr.Zero && p2 != IntPtr.Zero;
+                    active = true;
+                    for (var i = 0; i < count; i++)
+                    {
+                        active &= s_hookControllers[i] != IntPtr.Zero;
+                    }
                 }
             }
         }
@@ -1201,13 +1263,13 @@ public class AO_Detective : Script
         {
             active = false;
         }
-        s_p1Controller = active ? p1 : IntPtr.Zero;
-        s_p2Controller = active ? p2 : IntPtr.Zero;
+        s_p1Controller = active ? s_hookControllers[0] : IntPtr.Zero;
+        s_hookCount = active ? count : 0;
         s_hooksActive = active;
     }
 
     // The enemy's x-ray fade is worked out from the game's controller (player 1). For the length of
-    // this one call, the controller is player 2's when player 2 is nearer to this enemy.
+    // this one call, the controller is the nearest player's when that is not player 1 (version 9: any player).
     static unsafe void XrayFadeDetour(IntPtr self, float deltaTime)
     {
         var game = IntPtr.Zero;
@@ -1223,9 +1285,10 @@ public class AO_Detective : Script
                 {
                     saved = *(IntPtr*)(game + GameCachedPCOffset);
                     // only when the game's controller is player 1, as AO_MapFix sets it
-                    if (saved == s_p1Controller && NearerToPlayer2(self))
+                    var nearest = saved == s_p1Controller ? NearestPlayer(self) : 0;
+                    if (nearest > 0)
                     {
-                        *(IntPtr*)(game + GameCachedPCOffset) = s_p2Controller;
+                        *(IntPtr*)(game + GameCachedPCOffset) = s_hookControllers[nearest];
                         swapped = true;
                     }
                 }
@@ -1249,7 +1312,7 @@ public class AO_Detective : Script
         }
     }
 
-    // The game's answer, or yes when player 2 is within the enemy's own visibility distance
+    // The game's answer, or yes when an extra player is within the enemy's own visibility distance
     static unsafe int CanBeSeenDetour(IntPtr self)
     {
         var result = s_canBeSeen!(self);
@@ -1263,16 +1326,20 @@ public class AO_Detective : Script
             {
                 return result; // fading out to be deleted
             }
-            var pawn2 = *(IntPtr*)(s_p2Controller + ControllerPawnOffset);
-            if (pawn2 == IntPtr.Zero)
+            var max = *(float*)(self + EnemyMaxDistanceOffset);
+            if (max <= 0)
             {
                 return result;
             }
-            var max = *(float*)(self + EnemyMaxDistanceOffset);
-            if (max > 0 && DistanceSquared(self, pawn2) <= max * max)
+            for (var k = 1; k < s_hookCount; k++)
             {
-                s_extraSeen++;
-                return 1;
+                var other = s_hookControllers[k];
+                var pawn = other == IntPtr.Zero ? IntPtr.Zero : *(IntPtr*)(other + ControllerPawnOffset);
+                if (pawn != IntPtr.Zero && DistanceSquared(self, pawn) <= max * max)
+                {
+                    s_extraSeen++;
+                    return 1;
+                }
             }
         }
         catch (Exception)
@@ -1281,15 +1348,32 @@ public class AO_Detective : Script
         return result;
     }
 
-    static unsafe bool NearerToPlayer2(IntPtr enemy)
+    // Version 9: the number (0 = player 1) of the player nearest to this enemy; 0 if player 1 has no character
+    static unsafe int NearestPlayer(IntPtr enemy)
     {
         var pawn1 = *(IntPtr*)(s_p1Controller + ControllerPawnOffset);
-        var pawn2 = *(IntPtr*)(s_p2Controller + ControllerPawnOffset);
-        if (pawn1 == IntPtr.Zero || pawn2 == IntPtr.Zero)
+        if (pawn1 == IntPtr.Zero)
         {
-            return false;
+            return 0;
         }
-        return DistanceSquared(enemy, pawn2) < DistanceSquared(enemy, pawn1);
+        var best = 0;
+        var bestDistance = DistanceSquared(enemy, pawn1);
+        for (var k = 1; k < s_hookCount; k++)
+        {
+            var other = s_hookControllers[k];
+            var pawn = other == IntPtr.Zero ? IntPtr.Zero : *(IntPtr*)(other + ControllerPawnOffset);
+            if (pawn == IntPtr.Zero)
+            {
+                continue;
+            }
+            var distance = DistanceSquared(enemy, pawn);
+            if (distance < bestDistance)
+            {
+                best = k;
+                bestDistance = distance;
+            }
+        }
+        return best;
     }
 
     static unsafe float DistanceSquared(IntPtr a, IntPtr b)
@@ -1387,10 +1471,10 @@ public class AO_Detective : Script
         var extra = s_extraSeen - s_lastExtraSeen;
         s_lastSwaps = s_fadeSwaps;
         s_lastExtraSeen = s_extraSeen;
-        Log($"survey {s_surveys}: hooks {(s_hooksActive ? "active" : "not active")}; since the last survey the x-ray fade was worked out from P2 {swaps} times and P2 made an enemy visible {extra} times");
+        Log($"survey {s_surveys}: hooks {(s_hooksActive ? "active" : "not active")}; since the last survey the x-ray fade was worked out from another player than P1 {swaps} times and an extra player made an enemy visible {extra} times");
 
         var pawns = new List<Pawn>();
-        for (var i = 0; i < players.Count && i < 2; i++)
+        for (var i = 0; i < players.Count && i < MaxPlayers; i++)
         {
             pawns.Add(players[i].Actor?.Pawn!);
         }
@@ -1419,7 +1503,7 @@ public class AO_Detective : Script
         // mask meshes the game adds, and what the overlay copied)
         for (var i = 0; i < pawns.Count; i++)
         {
-            if (i < 2 && players[i].IsXrayEnabled && !s_charactersListed[i])
+            if (i < MaxPlayers && players[i].IsXrayEnabled && !s_charactersListed[i])
             {
                 s_charactersListed[i] = true;
                 for (var j = 0; j < pawns.Count; j++)
@@ -1433,8 +1517,8 @@ public class AO_Detective : Script
         }
     }
 
-    static readonly bool[] s_charactersListed = new bool[2];
-    static readonly string[] s_lastVantage = { "", "" };
+    static readonly bool[] s_charactersListed = new bool[MaxPlayers];
+    static readonly string[] s_lastVantage = { "", "", "", "" };
     static long s_nextVantageCheck;
     static int s_vantageLogs;
 
@@ -1449,7 +1533,7 @@ public class AO_Detective : Script
         s_nextVantageCheck = now + 1000;
         var players = Game.GetEngine().GamePlayers;
         List<RHidePoint>? hidePoints = null;
-        for (var i = 0; i < players.Count && i < 2; i++)
+        for (var i = 0; i < players.Count && i < MaxPlayers; i++)
         {
             if (!players[i].IsXrayEnabled || players[i].Actor?.Pawn is not { } pawn)
             {
@@ -1534,7 +1618,7 @@ public class AO_Detective : Script
     public delegate int ActorQueryDelegate(IntPtr self, IntPtr controller);
 
     static HighlightUpdateDelegate? s_highlightUpdate;
-    static readonly int[] s_updateCalls = new int[3];        // P1, P2, another controller
+    static readonly int[] s_updateCalls = new int[3];        // P1, players 2-4, another controller
     const bool HighlightsForTwo = true;
     const int TurnOffOffset = 0x8C10A0;
     static readonly byte[] TurnOffBytes = { 0x8B, 0x44, 0x24, 0x04, 0x83, 0xEC, 0x08, 0x55, 0x8B, 0xE9, 0x85, 0xC0, 0x74, 0x71, 0x83, 0xB8 };
@@ -1588,7 +1672,7 @@ public class AO_Detective : Script
 
     static bool OtherInFilterMode(IntPtr controller)
     {
-        for (var i = 0; i < 2; i++)
+        for (var i = 0; i < MaxPlayers; i++)
         {
             var other = s_playerControllers[i];
             if (other != IntPtr.Zero && other != controller && InFilterMode(other))
@@ -1619,13 +1703,20 @@ public class AO_Detective : Script
         }
     }
 
-    // Once a second while both players are in detective mode: do the listed actors answer the same
-    // for both? If not, only player 1's update runs
+    // Once a second while player 1 and another player are in detective mode: do the listed actors answer the same
+    // for them? If not, only player 1's update runs (version 9: player 1 against each other player in detective mode)
     static unsafe void ComparePlayers(long now)
     {
         var p1 = s_playerControllers[0];
-        var p2 = s_playerControllers[1];
-        var both = s_enabled && HighlightsForTwo && p1 != IntPtr.Zero && p2 != IntPtr.Zero && InFilterMode(p1) && InFilterMode(p2);
+        var others = new List<IntPtr>();
+        for (var k = 1; k < MaxPlayers; k++)
+        {
+            if (s_playerControllers[k] != IntPtr.Zero && InFilterMode(s_playerControllers[k]))
+            {
+                others.Add(s_playerControllers[k]);
+            }
+        }
+        var both = s_enabled && HighlightsForTwo && p1 != IntPtr.Zero && others.Count > 0 && InFilterMode(p1);
         if (!both)
         {
             if (s_leaderOnly)
@@ -1658,13 +1749,17 @@ public class AO_Detective : Script
             var table = *(IntPtr*)actor.Ptr;
             var query = Marshal.GetDelegateForFunctionPointer<ActorQueryDelegate>(*(IntPtr*)(table + ActorQuerySlot));
             var one = query(actor.Ptr, p1) == 0;
-            var two = query(actor.Ptr, p2) == 0;
-            if (one != two)
+            foreach (var other in others)
             {
-                differing++;
-                if (example.Length == 0)
+                var two = query(actor.Ptr, other) == 0;
+                if (one != two)
                 {
-                    example = $"{Name(actor)} (P1 {(one ? "highlight" : "no")}, P2 {(two ? "highlight" : "no")})";
+                    differing++;
+                    if (example.Length == 0)
+                    {
+                        example = $"{Name(actor)} (P1 {(one ? "highlight" : "no")}, P{Array.IndexOf(s_playerControllers, other) + 1} {(two ? "highlight" : "no")})";
+                    }
+                    break;
                 }
             }
         }
@@ -1686,8 +1781,9 @@ public class AO_Detective : Script
     static int s_updateReports;
     static bool s_reportedFunctions;
 
+    // 0 = player 1, 1 = any other local player (version 9: players 2-4), 2 = another controller
     static int Slot(IntPtr controller) =>
-        controller == IntPtr.Zero ? 2 : controller == s_playerControllers[0] ? 0 : controller == s_playerControllers[1] ? 1 : 2;
+        controller == IntPtr.Zero ? 2 : controller == s_playerControllers[0] ? 0 : Array.IndexOf(s_playerControllers, controller, 1) > 0 ? 1 : 2;
 
     static unsafe void HighlightUpdateDetour(IntPtr self, IntPtr hud, IntPtr controller)
     {
@@ -1766,7 +1862,7 @@ public class AO_Detective : Script
         s_nextUpdateReport = now + 5000;
         var players = Game.GetEngine().GamePlayers;
         var anyXray = false;
-        for (var i = 0; i < players.Count && i < 2; i++)
+        for (var i = 0; i < players.Count && i < MaxPlayers; i++)
         {
             anyXray |= players[i].IsXrayEnabled;
         }
@@ -1780,7 +1876,7 @@ public class AO_Detective : Script
                 {
                     continue;
                 }
-                text.Append(slot < 2 ? $" | P{slot + 1}" : " | another controller")
+                text.Append(slot == 0 ? " | P1" : slot == 1 ? (players.Count > 2 ? $" | P2-P{players.Count}" : " | P2") : " | another controller")
                     .Append(slot < 2 && slot < players.Count ? $" (detective {players[slot].IsXrayEnabled})" : "")
                     .Append($": update {s_updateCalls[slot]}x{(s_updateConditions[slot].Length > 0 ? $" ({s_updateConditions[slot]})" : "")}, skipped {s_updatesSkipped[slot]}, switch-off run {s_turnOffsRun[slot]} / skipped {s_turnOffsSkipped[slot]}");
                 for (var f = 0; f < 5; f++)

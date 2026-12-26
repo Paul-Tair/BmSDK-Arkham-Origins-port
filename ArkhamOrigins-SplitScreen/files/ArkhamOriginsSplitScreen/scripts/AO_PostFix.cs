@@ -1,7 +1,7 @@
 using BmSDK;
 using BmSDK.Engine;
 
-// Arkham Origins split-screen project - the blurred "ghost" on player 2's half (version 5, written for Origins).
+// Arkham Origins split-screen project - the blurred "ghost" on player 2's half (version 6, written for Origins).
 //
 // The problem: with two players, player 2's half showed a large, blurred, misaligned copy of player 2's own
 // picture (also at the main menu). It comes from the game's main effect pass ("UberEffect", class RockOn),
@@ -16,13 +16,19 @@ using BmSDK.Engine;
 // variant 3 the two halves looked the same (user's screenshots). Hiding player 1's pass broke player 2's half.
 //
 // What it does, while two or more players are present (F10 = on/off, on at start): in the main effect pass of
-// every player after player 1, the pass stops taking its values from the map (bUseWorldSettings = false) and
-// its own depth of field, bloom and motion blur are set to 0. Player 1's pass is not touched. The values are
+// every player (up to version 5: every player after player 1), the pass stops taking its values from the map
+// (bUseWorldSettings = false) and its own depth of field, bloom and motion blur are set to 0. The values are
 // remembered and put back when player 2 leaves or after F10. Only effects in the players' current chains are
 // touched; nothing is saved to any file.
 //
-// Known limit: player 2's half no longer follows the map's own colour changes for that pass, and has no depth
-// of field, bloom or motion blur.
+// Known limit: with two players, the halves no longer follow the map's own colour changes for that pass, and have
+// no depth of field, bloom or motion blur.
+//
+// Version 6 (for 2.0; the user wants both halves to look the same): while two or more players are present, player
+// 1's main effect pass gets the same change (own values, depth of field, bloom and motion blur at 0), so both
+// halves look alike. This is not the v4 variant that broke player 2's half: that one hid player 1's pass
+// (bShowInGame = false); here the pass stays on. With one player, player 1's values are put back as before, so solo
+// play looks as in the normal game.
 [Script]
 public class AO_PostFix : Script
 {
@@ -43,7 +49,7 @@ public class AO_PostFix : Script
 
     public override void Main()
     {
-        Debug.Log("AO_PostFix v5: loaded (with two players: player 2's main effect pass without depth of field, bloom and motion blur, which drew a misplaced blurred copy on player 2's half; F10 = on/off, on at start)");
+        Debug.Log("AO_PostFix v6: loaded (with two players: every player's main effect pass without depth of field, bloom and motion blur - on player 2's half these drew a misplaced blurred copy, and player 1's half is made to match; F10 = on/off, on at start)");
     }
 
     public override void OnKeyDown(Keys key)
@@ -111,7 +117,7 @@ public class AO_PostFix : Script
         if (!s_applied)
         {
             s_applied = true;
-            Debug.Log($"AO_PostFix: two players: player 2's main effect pass without depth of field, bloom and motion blur ({changed} effect(s))");
+            Debug.Log($"AO_PostFix: two players: both players' main effect passes without depth of field, bloom and motion blur ({changed} effect(s))");
         }
     }
 
@@ -127,11 +133,12 @@ public class AO_PostFix : Script
         return main;
     }
 
-    // Players 2 and up: the main effect pass on its own values, with depth of field, bloom and motion blur at 0
+    // Every player (version 6: player 1 too): the main effect pass on its own values, with depth of field, bloom
+    // and motion blur at 0
     static int Apply(TArray<LocalPlayer> players)
     {
         var count = 0;
-        for (var i = 1; i < players.Count; i++)
+        for (var i = 0; i < players.Count; i++)
         {
             var effects = players[i]?.PlayerPostProcess?.Effects;
             if (effects is null)

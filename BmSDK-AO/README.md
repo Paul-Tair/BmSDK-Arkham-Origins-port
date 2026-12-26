@@ -8,6 +8,8 @@ You need it to run script mods for Arkham Origins, such as
 [Arkham Origins Split-Screen](#mods-that-use-it). On its own it changes nothing in the game.
 
 Version 1.0.0. This is an unofficial port; it is not made or supported by the BmSDK team.
+There are two downloads of the same files: the GitHub download with an installer, and the
+**Nexus version** without one (see [Nexus version](#nexus-version-no-installer-copy-by-hand)).
 
 ## Requirements
 
@@ -54,6 +56,32 @@ Copy everything inside `files\Binaries\Win32` into
 `<your game folder>\SinglePlayer\Binaries\Win32`, and let Windows merge the folders. (Without the
 installer there is no install record; Uninstall.bat can still remove the files by name.)
 
+### Nexus version (no installer, copy by hand)
+
+The "Nexus version" holds the same BmSDK-AO files as the GitHub download, without Install.bat,
+Uninstall.bat, the installer script, the source zip and the class dumper (`extras`); those are only
+in the GitHub download. Its files are laid out exactly as they go into the game folder.
+
+1. Close the game if it is running.
+2. Extract the download (right-click the zip, **Extract All**). Open the extracted
+   `BmSDK-AO 1.0.0 Nexus version` folder.
+3. Open the game folder: in Steam, right-click **Batman: Arkham Origins**, **Manage**, **Browse local
+   files**. It is the folder that contains `SinglePlayer`.
+4. Look in `SinglePlayer\Binaries\Win32` of the game folder. If a `dinput8.dll` is already there, it
+   belongs to another mod: copy it somewhere safe first, because BmSDK-AO's (Ultimate ASI Loader)
+   replaces it. If the other one was an ASI loader too, that mod's `.asi` plugins are still loaded.
+5. Drag the `SinglePlayer` folder from the download into the game folder. Windows says the folder
+   already exists: choose to merge it (**Yes**), and **Replace** the files if it asks.
+6. Check: `SinglePlayer\Binaries\Win32` of the game folder now has `dinput8.dll`,
+   `plugins\BmSDK.Host.asi` and an `sdk` folder with about 287 files.
+
+Then start the game from Steam as usual. To see that it works, follow
+[Check that it works](#check-that-it-works) below (`examples\AO_Hello.cs` is in the Nexus version too).
+
+If your antivirus program removes or blocks `dinput8.dll` or `BmSDK.Host.asi`: both are DLLs that load
+into the game, which is what some antivirus programs warn about. They are the same files as in the
+GitHub download, where the source is published.
+
 ## Check that it works
 
 1. Create the folder `SinglePlayer\BMGame\Scripts` in the game folder, if it isn't there.
@@ -98,13 +126,14 @@ they are empty) and, if you agree, the log files.
 `BMGame\Scripts` and `BMGame\Mods` are left alone: without BmSDK they do nothing. Mods with their
 own uninstaller should be removed with it (before or after, it doesn't matter).
 
-By hand: delete `dinput8.dll` (unless another mod uses it), `plugins\BmSDK.Host.asi`, the `sdk`
-folder, `BmSDK.log`, `BmSDK.Host.log` and `BmSDK-AO.install.json` from `SinglePlayer\Binaries\Win32`.
+By hand (also for the Nexus version): close the game and delete `dinput8.dll` (unless another mod
+uses it), `plugins\BmSDK.Host.asi`, the `sdk` folder, `BmSDK.log`, `BmSDK.Host.log` and
+`BmSDK-AO.install.json` (if there is one) from `SinglePlayer\Binaries\Win32`. If you had saved another
+mod's `dinput8.dll` before installing, put it back.
 
 ## Mods that use it
 
-- **Arkham Origins Split-Screen**: local two-player split-screen co-op (separate download, with its
-  own installer).
+- **Arkham Origins Split-Screen**: local split-screen co-op for up to four players (separate download).
 
 ## What is different from BmSDK for Arkham City
 

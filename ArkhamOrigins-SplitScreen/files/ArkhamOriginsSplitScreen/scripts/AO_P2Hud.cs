@@ -46,6 +46,13 @@ using BmSDK.Engine;
 // loads that file first (as AO_Robin loads Robin's character). Replaces AO_GadgetIconProbe.cs (remove it:
 // both would redirect SetGadgetIconName).
 //
+// Version 6 (2.0 test 12: players 3 and 4 as Deathstroke and Joker showed question marks for every gadget, as
+// player 2's Robin did before version 5): the game builds the HUD of players 3 and 4 itself (it counts them as
+// primary players), so this script never built them and never gave their gadget panel the player's own icon set.
+// Now any extra player whose HUD the game made, and whose character is not player 1's (by acronym), gets the
+// same treatment as version 5 gives player 2: "Icons_" + his acronym on his own gadget panel, once it is ready,
+// then his gadgets are sent again; the game's later SetGadgetIconName calls on that panel use his set too.
+//
 // Version 3 fixes the timing: each map (and each reload after a death) is detected by player 1's
 // controller changing, and the 20-second wait for the selector starts when player 2's HUD exists.
 [Script]
@@ -61,6 +68,7 @@ public class AO_P2Hud : Script
     static readonly Dictionary<string, long> s_iconDeadline = new();
     static bool s_iconReportDone;
     static int s_iconLogs;
+    static readonly HashSet<string> s_iconNoted = new(); // version 6: game-made HUDs already looked at
 
     public override void OnTick()
     {
@@ -85,6 +93,7 @@ public class AO_P2Hud : Script
             s_iconSets.Clear();
             s_iconsDone.Clear();
             s_iconDeadline.Clear();
+            s_iconNoted.Clear();
             s_notBefore = Environment.TickCount64 + 3000;
         }
 
@@ -141,6 +150,7 @@ public class AO_P2Hud : Script
                 }
                 try
                 {
+                    NoteOwnIconSet(i, controller, p1);
                     ApplyIconSet(i, controller);
                 }
                 catch (Exception e)
@@ -150,6 +160,29 @@ public class AO_P2Hud : Script
                 }
             }
         }
+    }
+
+    // Version 6: a HUD the game made for an extra player whose character is not player 1's gets his own icon set
+    static void NoteOwnIconSet(int index, RPlayerController controller, RPlayerController p1)
+    {
+        var key = controller.GetPathName();
+        if (s_iconSets.ContainsKey(key) || s_iconsDone.Contains(key) || s_iconNoted.Contains(key))
+        {
+            return;
+        }
+        if (controller.Pawn is null || p1.Pawn is null)
+        {
+            return; // characters not there yet: look again later
+        }
+        s_iconNoted.Add(key);
+        var own = CharacterDataFor(controller.Pawn)?.CharacterAcronym.ToString() ?? "";
+        var first = CharacterDataFor(p1.Pawn)?.CharacterAcronym.ToString() ?? "";
+        if (own.Length == 0 || first.Length == 0 || Eq(own, first))
+        {
+            return;
+        }
+        s_iconSets[key] = "Icons_" + own;
+        Debug.Log($"AO_P2Hud: P{index + 1}: HUD made by the game for character '{own}' (player 1's is '{first}'): his gadget icons will be 'Icons_{own}'");
     }
 
     // Version 5: the player's own icon set on the player's own gadget panel, once the panel is ready and the

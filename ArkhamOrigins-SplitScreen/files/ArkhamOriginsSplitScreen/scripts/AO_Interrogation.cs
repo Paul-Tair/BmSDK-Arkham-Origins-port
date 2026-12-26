@@ -33,6 +33,9 @@ using BmSDK.Engine;
 //   - U = rescue: for each interrogation still in progress, the game's CancelSpecialMove and then its
 //     FinishSpecialMove (test 33: CancelSpecialMove alone left player 2 holding the thug,
 //     FinishSpecialMove freed him).
+//
+// Version 1.1 (2.0, players 3 and 4): the interrogation fix already works for whichever player interrogates; the
+// controller-state lines while an interrogation is in progress now cover all four players, not two.
 [Script]
 public class AO_Interrogation : Script
 {
@@ -51,7 +54,7 @@ public class AO_Interrogation : Script
     static readonly Dictionary<IntPtr, string> s_lastState = new();
     static readonly Dictionary<IntPtr, bool> s_lastCamera = new();
     static readonly Dictionary<IntPtr, int> s_actions = new();
-    static readonly string[] s_lastPlayerState = { "", "" };
+    static readonly string[] s_lastPlayerState = { "", "", "", "" };
 
     static readonly string[] Watched =
     {
@@ -94,7 +97,7 @@ public class AO_Interrogation : Script
 
     public override void Main()
     {
-        Debug.Log("AO_Interrogation v1: loaded (an interrogation's conversation is played for the player who is interrogating, not always player 1; logging of interrogations and dialogue mode; U = rescue a player stuck in an interrogation)");
+        Debug.Log("AO_Interrogation v1.1: loaded (an interrogation's conversation is played for the player who is interrogating, not always player 1; logging of interrogations and dialogue mode; U = rescue a player stuck in an interrogation)");
         WarnIfProbeInstalled();
     }
 
@@ -748,7 +751,7 @@ public class AO_Interrogation : Script
 
     static void WatchPlayerStates()
     {
-        for (var i = 0; i < 2; i++)
+        for (var i = 0; i < 4; i++)
         {
             var controller = ControllerOf(i);
             if (controller is null)

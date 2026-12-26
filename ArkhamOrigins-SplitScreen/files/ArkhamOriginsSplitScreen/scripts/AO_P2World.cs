@@ -167,6 +167,27 @@ using BmSDK.Engine;
 //     is still asked last;
 //   - the [seen] line says which category started the fight, the distance and whether player 2 was
 //     on the ground or in the air; the 2 s summary counts the answers per category.
+//
+// Version 11 (for 2.0; story play-through: Copperhead's vanish did not come and Deathstroke could be left on the floor
+// with health left; both fights are written for one Batman, see AO_Bosses): the boss that player 1 is fighting (his
+// RPlayerController.CurrentBossPawn, published by AO_Bosses as AO_Bosses.BossPawn) is left out of the "nearest
+// player" rule and of the sight help, so it keeps player 1 as its target (AO_Bosses also sets that every frame).
+// Everything else is unchanged; enemies that are not the current boss (Copperhead's copies, henchmen) still go for
+// the nearest player.
+//
+// Version 12 (2.0, players 3 and 4): everything this script did for player 2 is done for each extra player
+// (players 2, 3 and 4), each on his own:
+//   - the stasis question: if the game says "stasis", the same test is repeated from each extra player's side
+//     (the first one that keeps the enemy awake wins; his ICStasisRange clears bICForceStasis, as for player 2);
+//   - noticed by sight: an idle enemy whose idle behaviour watches an extra player and whose target is that
+//     player is checked with that player's character and position (field of view, range, close by, CanSeeActor);
+//     the fallback check runs for enemies nearer to some extra player than to player 1;
+//   - nearest player: an enemy's target and its idle behaviours' Batman become the player who is clearly easiest to
+//     reach among all players (the same margin as before: 300 units or 30% of the distance to the current one);
+//   - the [near P2] lines are for enemies nearer to any extra player than to player 1 (the line names the player);
+//     the [fight start] lines give the distance to player 1 and to the nearest other player; the player names in
+//     every line are P1 to P4.
+// With two players the rules are exactly version 11's.
 [Script]
 public class AO_P2World : Script
 {
@@ -233,9 +254,16 @@ public class AO_P2World : Script
     static long s_perfUpdateTicks, s_perfDetourTicks, s_perfIdleTicks, s_perfDetourCalls, s_perfIdleCalls, s_perfFrames;
     static long s_nextPerf;
 
-    // Player 2's position, refreshed every frame on the game thread (the detour runs there too)
-    static bool s_p2Valid;
-    static float s_p2X, s_p2Y, s_p2Z;
+    // Version 12: each player's character and position (index = player number - 1; index 0, player 1, is not used
+    // by the stasis and sight help), refreshed every frame on the game thread (the detour runs there too)
+    const int MaxPlayers = 4;
+    static readonly bool[] s_xValid = new bool[MaxPlayers];
+    static readonly float[] s_xX = new float[MaxPlayers], s_xY = new float[MaxPlayers], s_xZ = new float[MaxPlayers];
+    static readonly IntPtr[] s_xPtr = new IntPtr[MaxPlayers];
+    static readonly Pawn?[] s_xPawn = new Pawn?[MaxPlayers];
+    static bool s_anyExtra;
+    // Version 12: every player's character for the names in log lines (P1 to P4), set at each update
+    static readonly IntPtr[] s_whoPlayers = new IntPtr[MaxPlayers];
     static long s_frame;
 
     static long s_keptAwake;
@@ -268,10 +296,8 @@ public class AO_P2World : Script
     static IntPtr s_moveToClass;
     static IntPtr s_aiControllerClass;
 
-    // "Noticed by sight" for player 2 (version 5)
+    // "Noticed by sight" for the extra players (version 5; version 12: players 2 to 4, in s_xPtr / s_xPawn)
     static bool s_sightHelp = true;
-    static IntPtr s_p2Ptr;
-    static Pawn? s_p2Pawn; // version 8: player 2's character, for the enemy's own perception check
     const long SlowSpotGapMs = 1000;
     // Version 9: the sight rule for player 2
     const float ConeHorizontal = 0.5f;  // cos of the angle left/right of where the enemy looks (60 degrees), as the game's idle check
@@ -318,7 +344,7 @@ public class AO_P2World : Script
         }
         s_original = DetourUtil.NewDetour<ShouldStasisDelegate>(StasisFunctionOffset, ShouldStasisDetour);
         s_installed = true;
-        Debug.Log("AO_P2World v10: loaded (enemies near player 2 out of stasis and noticing him by sight (field of view, range, close by), [fight start] lines, nearest reachable player, [near P2] lines; F4 = sight help, F6 = stasis help, F8 = nearest player (all on at start); F9 = enemy report (off at start))");
+        Debug.Log("AO_P2World v12: loaded (up to 4 players; the current boss is left with player 1; enemies near each extra player out of stasis and noticing him by sight (field of view, range, close by), [fight start] lines, nearest reachable player, [near P2] lines; F4 = sight help, F6 = stasis help, F8 = nearest player (all on at start); F9 = enemy report (off at start))");
     }
 
     public override void OnKeyDown(Keys key)
@@ -367,7 +393,7 @@ public class AO_P2World : Script
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
-            RefreshPlayer2();
+            RefreshPlayers();
             var now = Environment.TickCount64;
             if (now >= s_nextUpdate)
             {
@@ -387,8 +413,9 @@ public class AO_P2World : Script
         }
         catch (Exception e)
         {
-            s_p2Valid = false;
-            s_p2Ptr = IntPtr.Zero;
+            Array.Clear(s_xValid);
+            Array.Clear(s_xPtr);
+            s_anyExtra = false;
             if (s_updateErrors < 5)
             {
                 s_updateErrors++;
@@ -397,28 +424,54 @@ public class AO_P2World : Script
         }
     }
 
-    static void RefreshPlayer2()
+    // Version 12: players 2 to 4 (each one valid while he has a living character in a map)
+    static void RefreshPlayers()
     {
         var players = Game.GetEngine().GamePlayers;
-        var p2 = players.Count > 1 ? players[1].Actor?.Pawn : null;
-        if (p2 is null || p2.Health <= 0 || Game.GetGameInfo().IsFrontend())
+        var frontend = Game.GetGameInfo().IsFrontend();
+        var any = false;
+        for (var k = 1; k < MaxPlayers; k++)
         {
-            s_p2Valid = false;
-            s_p2Ptr = IntPtr.Zero;
-            return;
+            var pawn = !frontend && k < players.Count ? players[k]?.Actor?.Pawn : null;
+            if (pawn is null || pawn.Health <= 0)
+            {
+                s_xValid[k] = false;
+                s_xPtr[k] = IntPtr.Zero;
+                s_xPawn[k] = null;
+                continue;
+            }
+            s_xPtr[k] = pawn.Ptr;
+            s_xPawn[k] = pawn;
+            var location = pawn.Location;
+            s_xX[k] = location.X;
+            s_xY[k] = location.Y;
+            s_xZ[k] = location.Z;
+            s_xValid[k] = true;
+            any = true;
         }
-        s_p2Ptr = p2.Ptr;
-        s_p2Pawn = p2;
-        var location = p2.Location;
-        s_p2X = location.X;
-        s_p2Y = location.Y;
-        s_p2Z = location.Z;
-        s_p2Valid = true;
+        s_anyExtra = any;
+    }
+
+    // Version 12: the extra player (1 to 3) whose character this is, or -1
+    static int ExtraIndex(IntPtr pawn)
+    {
+        if (pawn == IntPtr.Zero)
+        {
+            return -1;
+        }
+        for (var k = 1; k < MaxPlayers; k++)
+        {
+            if (s_xValid[k] && s_xPtr[k] == pawn)
+            {
+                return k;
+            }
+        }
+        return -1;
     }
 
     // ---------------------------------------------------------------- the stasis question
 
-    // The game's answer, then the same test from player 2's side if the answer was "stasis"
+    // The game's answer, then the same test from each extra player's side if the answer was "stasis"
     static unsafe int ShouldStasisDetour(IntPtr pawn)
     {
         var result = s_original!(pawn);
@@ -428,12 +481,22 @@ public class AO_P2World : Script
         {
             var ours = result;
             var unforced = false;
-            if (result != 0 && s_enabled && s_p2Valid)
+            if (result != 0 && s_enabled && s_anyExtra)
             {
-                if (AwakeForPlayer2((byte*)pawn, out unforced))
+                for (var k = 1; k < MaxPlayers; k++)
                 {
-                    s_keptAwake++;
-                    ours = 0;
+                    if (!s_xValid[k])
+                    {
+                        continue;
+                    }
+                    var awake = AwakeForPlayer((byte*)pawn, k, out var cleared);
+                    unforced |= cleared;
+                    if (awake)
+                    {
+                        s_keptAwake++;
+                        ours = 0;
+                        break;
+                    }
                 }
             }
             s_asks[pawn] = new Ask(s_frame, result, ours, unforced);
@@ -447,8 +510,8 @@ public class AO_P2World : Script
         }
     }
 
-    // The game's stasis check (+0x9B5D10), step by step, with player 2 as the player
-    static unsafe bool AwakeForPlayer2(byte* pawn, out bool unforced)
+    // The game's stasis check (+0x9B5D10), step by step, with extra player k as the player (version 12; was player 2)
+    static unsafe bool AwakeForPlayer(byte* pawn, int k, out bool unforced)
     {
         unforced = false;
         if (*(IntPtr*)(pawn + PawnStasisLinkPawn) != IntPtr.Zero)
@@ -465,9 +528,9 @@ public class AO_P2World : Script
         {
             return false;
         }
-        var dx = *(float*)(pawn + ActorLocation) - s_p2X;
-        var dy = *(float*)(pawn + ActorLocation + 4) - s_p2Y;
-        var dz = *(float*)(pawn + ActorLocation + 8) - s_p2Z;
+        var dx = *(float*)(pawn + ActorLocation) - s_xX[k];
+        var dy = *(float*)(pawn + ActorLocation + 4) - s_xY[k];
+        var dz = *(float*)(pawn + ActorLocation + 8) - s_xZ[k];
         var distanceSq = dx * dx + dy * dy + dz * dz;
 
         var flags = *(int*)(pawn + PawnFlags918);
@@ -557,7 +620,7 @@ public class AO_P2World : Script
         s_perfIdleCalls++;
         try
         {
-            if (s_sightHelp && s_p2Valid && s_p2Ptr != IntPtr.Zero)
+            if (s_sightHelp && s_anyExtra)
             {
                 SightCheck(self, result, fromGame: true);
             }
@@ -576,13 +639,21 @@ public class AO_P2World : Script
 
     static unsafe void SightCheck(RBM2Behaviour_IdleConfig self, bool closeResult, bool fromGame)
     {
+        if (AO_Bosses.IsBoss(self.HostPawn?.Ptr ?? IntPtr.Zero))
+        {
+            return; // version 11: the current boss stays with player 1
+        }
         var behaviour = self.Ptr;
         var source = fromGame ? "game's check" : "this script's check";
-        if (*(IntPtr*)((byte*)behaviour + BehaviourBatman) != s_p2Ptr)
+        // Version 12: the extra player this behaviour watches (player 1, or nobody: the game handles it)
+        var k = ExtraIndex(*(IntPtr*)((byte*)behaviour + BehaviourBatman));
+        if (k < 0)
         {
-            SetReason(behaviour, $"watches another player ({source})");
-            return; // watches player 1: the game handles it
+            SetReason(behaviour, $"watches player 1 or nobody ({source})");
+            return;
         }
+        var watchedPtr = s_xPtr[k];
+        var name = $"player {k + 1}";
         if (fromGame)
         {
             s_lastIdleCall[behaviour] = s_frame;
@@ -609,7 +680,7 @@ public class AO_P2World : Script
             return;
         }
         var villain = self.Villain;
-        if (villain is null || *(IntPtr*)((byte*)villain.Ptr + PawnTargetPlayer) != s_p2Ptr || villain.Health <= 0)
+        if (villain is null || *(IntPtr*)((byte*)villain.Ptr + PawnTargetPlayer) != watchedPtr || villain.Health <= 0)
         {
             SetReason(behaviour, $"{(villain is null ? "no enemy" : villain.Health <= 0 ? "down" : "targets another player")} ({source})");
             return;
@@ -641,14 +712,14 @@ public class AO_P2World : Script
         // Version 9: the enemy notices player 2 when he is in its field of view (the cone the game's own idle
         // check uses) within sight range, or close by and not crouching; its own perception's QuickSpot or
         // better also counts. Far in the cone (beyond InstantRange) it takes NoticeFarMs.
-        var p2Pawn = s_p2Pawn;
-        if (p2Pawn is null || p2Pawn.Ptr != s_p2Ptr)
+        var p2Pawn = s_xPawn[k];
+        if (p2Pawn is null || p2Pawn.Ptr != watchedPtr)
         {
-            SetReason(behaviour, $"player 2's character not known ({source})");
+            SetReason(behaviour, $"{name}'s character not known ({source})");
             return;
         }
         var enemyLocation = villain.Location;
-        var p2Location = new Vector3(s_p2X, s_p2Y, s_p2Z);
+        var p2Location = new Vector3(s_xX[k], s_xY[k], s_xZ[k]);
         var view = controller.GetViewDir(false);
         var geo = Geometry(enemyLocation, view, p2Location);
         var crouched = p2Pawn.bIsCrouched;
@@ -663,7 +734,7 @@ public class AO_P2World : Script
         if (why.Length == 0)
         {
             s_slowSpot.Remove(behaviour);
-            SetReason(behaviour, $"player 2 not in view: {geo.Text}{(crouched ? ", crouching" : "")}, perception {VisName(category)} ({source})");
+            SetReason(behaviour, $"{name} not in view: {geo.Text}{(crouched ? ", crouching" : "")}, perception {VisName(category)} ({source})");
             return;
         }
         var slowFor = 0L;
@@ -682,7 +753,7 @@ public class AO_P2World : Script
             slowFor = nowMs - since;
             if (slowFor < NoticeFarMs)
             {
-                SetReason(behaviour, $"noticing player 2 far away ({slowFor} ms of {NoticeFarMs}): {geo.Text} ({source})");
+                SetReason(behaviour, $"noticing {name} far away ({slowFor} ms of {NoticeFarMs}): {geo.Text} ({source})");
                 return;
             }
         }
@@ -691,21 +762,22 @@ public class AO_P2World : Script
         var seenShare = villain.CanSeeActor(p2Pawn, false, false, false);
         if (seenShare < SeenShareNeeded)
         {
-            SetReason(behaviour, $"cannot see player 2 ({why}, but only {seenShare:0.00} of him visible): {geo.Text} ({source})");
+            SetReason(behaviour, $"cannot see {name} ({why}, but only {seenShare:0.00} of him visible): {geo.Text} ({source})");
             return;
         }
         s_slowSpot.Remove(behaviour);
-        SetReason(behaviour, $"saw player 2 ({why}): {geo.Text} ({source})");
+        SetReason(behaviour, $"saw {name} ({why}): {geo.Text} ({source})");
         s_losSeen++;
         s_sightStarts++;
         s_ourStarts[controller.Ptr] = nowMs;
-        Debug.Log($"AO_P2World: [seen] {ObjectName(villain.Ptr)} noticed player 2 ({why}{(slowFor > 0 ? $" for {slowFor} ms" : "")}): {geo.Text}, {seenShare:0.00} of him visible; player 2 {p2Pawn.Physics}{(crouched ? ", crouching" : "")}; perception {VisName(category)} ({(fromGame ? "game's idle check" : "this script's update")}): starting combat");
+        Debug.Log($"AO_P2World: [seen] {ObjectName(villain.Ptr)} noticed {name} ({why}{(slowFor > 0 ? $" for {slowFor} ms" : "")}): {geo.Text}, {seenShare:0.00} of him visible; {name} {p2Pawn.Physics}{(crouched ? ", crouching" : "")}; perception {VisName(category)} ({(fromGame ? "game's idle check" : "this script's update")}): starting combat");
         self.TriggerCombat(false);
     }
 
     static float Sq(float value) => value * value;
 
-    // Version 9: logs where each enemy's fight starts (to compare player 2's sight rule with the game's own for player 1)
+    // Version 9: logs where each enemy's fight starts (to compare the extra players' sight rule with the game's own for
+    // player 1). Version 12: "P2" here is the nearest extra player (p2Ptr, p2Location), named by his number.
     static unsafe void TrackFight(RBMPawnAI enemy, byte* ptr, Vector3 location, Vector3 p1Location, Vector3 p2Location, IntPtr p1Ptr, IntPtr p2Ptr)
     {
         var controller = *(byte**)(ptr + PawnController);
@@ -722,11 +794,17 @@ public class AO_P2World : Script
         var ours = s_ourStarts.TryGetValue((IntPtr)controller, out var at) && Environment.TickCount64 - at < 3000;
         var players = Game.GetEngine().GamePlayers;
         var pawn1 = players.Count > 0 ? players[0]?.Actor?.Pawn : null;
-        var pawn2 = players.Count > 1 ? players[1]?.Actor?.Pawn : null;
+        var k2 = ExtraIndex(p2Ptr);
+        var pawn2 = k2 > 0 ? s_xPawn[k2] : null;
+        var name2 = k2 > 0 ? $"P{k2 + 1}" : "P2";
         var to1 = Geometry(location, look, p1Location).Text;
-        var to2 = p2Ptr != IntPtr.Zero ? Geometry(location, look, p2Location).Text : "no player 2";
-        var who = target == p1Ptr ? "P1" : target == p2Ptr ? "P2" : "neither player";
-        Debug.Log($"AO_P2World: [fight start] {ObjectName(enemy.Ptr)} targets {who}{(ours ? ", started by this script's sight help" : ", started by the game")}: to P1 {to1} ({MoveText(pawn1)}); to P2 {to2} ({MoveText(pawn2)}){(s_fightLines == MaxFightLines ? " (no more [fight start] lines)" : "")}");
+        var to2 = p2Ptr != IntPtr.Zero ? Geometry(location, look, p2Location).Text : "no other player";
+        var who = Who(target);
+        if (who == "other")
+        {
+            who = "no player";
+        }
+        Debug.Log($"AO_P2World: [fight start] {ObjectName(enemy.Ptr)} targets {who}{(ours ? ", started by this script's sight help" : ", started by the game")}: to P1 {to1} ({MoveText(pawn1)}); to {name2} (nearest other player) {to2} ({MoveText(pawn2)}){(s_fightLines == MaxFightLines ? " (no more [fight start] lines)" : "")}");
     }
 
     static string MoveText(Pawn? pawn) => pawn is null ? "none" : $"{pawn.Physics}{(pawn.bIsCrouched ? ", crouching" : "")}";
@@ -767,7 +845,7 @@ public class AO_P2World : Script
         s_sightReason[behaviour] = reason;
     }
 
-    // For enemies watching player 2 whose idle check the game has not run for 2 s
+    // For enemies watching an extra player whose idle check the game has not run for 2 s
     static unsafe void SightFallback(RBMPawnAI enemy, byte* ptr)
     {
         var controller = *(byte**)(ptr + PawnController);
@@ -832,15 +910,27 @@ public class AO_P2World : Script
 
         var players = Game.GetEngine().GamePlayers;
         var p1 = players.Count > 0 ? players[0].Actor?.Pawn : null;
-        var p2 = players.Count > 1 ? players[1].Actor?.Pawn : null;
         var p1Ptr = p1?.Ptr ?? IntPtr.Zero;
-        var p2Ptr = s_p2Valid ? (p2?.Ptr ?? IntPtr.Zero) : IntPtr.Zero;
         var fullRange = game.FullStasisRange;
         var p1Location = p1?.Location ?? Vector3.Zero;
-        var p2Location = p2?.Location ?? Vector3.Zero;
-        var p2Far = p1Ptr != IntPtr.Zero && p2Ptr != IntPtr.Zero && Vector3.Distance(p1Location, p2Location) > fullRange;
+        // Version 12: the extra players (2 to 4) with a living character, and every player for the names in the log
+        s_whoPlayers[0] = p1Ptr;
+        var extras = new List<int>();
+        var extraLocations = new Vector3[MaxPlayers];
+        for (var k = 1; k < MaxPlayers; k++)
+        {
+            s_whoPlayers[k] = k < players.Count ? players[k]?.Actor?.Pawn?.Ptr ?? IntPtr.Zero : IntPtr.Zero;
+            if (s_xValid[k] && s_xPtr[k] != IntPtr.Zero)
+            {
+                extras.Add(k);
+                extraLocations[k] = new Vector3(s_xX[k], s_xY[k], s_xZ[k]);
+            }
+        }
+        // Some extra player far from player 1 (the near-player report is about enemies near such players)
+        var farExtras = extras.Where(k => p1Ptr != IntPtr.Zero && Vector3.Distance(p1Location, extraLocations[k]) > fullRange).ToList();
+        var p2Far = farExtras.Count > 0;
 
-        LogPlayerList(p1Ptr, p2Ptr);
+        LogPlayerList();
 
         // Forget stasis answers older than about 20 s (enemies that are gone or no longer asked)
         if (s_asks.Count > 0)
@@ -866,7 +956,20 @@ public class AO_P2World : Script
             seen.Add(enemy.Ptr);
             var location = *(Vector3*)(ptr + ActorLocation);
             var d1 = p1Ptr != IntPtr.Zero ? Vector3.Distance(location, p1Location) : float.MaxValue;
-            var d2 = p2Ptr != IntPtr.Zero ? Vector3.Distance(location, p2Location) : float.MaxValue;
+            // Version 12: d2 is the distance to the nearest extra player (k2, p2Ptr, p2Location)
+            var d2 = float.MaxValue;
+            var k2 = -1;
+            foreach (var k in extras)
+            {
+                var dk = Vector3.Distance(location, extraLocations[k]);
+                if (dk < d2)
+                {
+                    d2 = dk;
+                    k2 = k;
+                }
+            }
+            var p2Ptr = k2 > 0 ? s_xPtr[k2] : IntPtr.Zero;
+            var p2Location = k2 > 0 ? extraLocations[k2] : Vector3.Zero;
             var alive = *(int*)(ptr + PawnHealth) > 0;
 
             if (alive && p1Ptr != IntPtr.Zero && Math.Min(d1, d2) <= FightLogRange)
@@ -885,7 +988,7 @@ public class AO_P2World : Script
                 }
             }
 
-            if (p2Far && alive && d2 <= fullRange)
+            if (p2Far && alive && farExtras.Any(k => Vector3.Distance(location, extraLocations[k]) <= fullRange))
             {
                 nearP2++;
                 var asleepNow = (*(int*)(ptr + ActorFlagsA0) & 0x40) != 0;
@@ -911,12 +1014,18 @@ public class AO_P2World : Script
                 }
             }
 
-            if (s_nearestPlayer && alive && p1Ptr != IntPtr.Zero && p2Ptr != IntPtr.Zero && Math.Min(d1, d2) <= fullRange)
+            if (s_nearestPlayer && alive && p1Ptr != IntPtr.Zero && p2Ptr != IntPtr.Zero && Math.Min(d1, d2) <= fullRange && !AO_Bosses.IsBoss(enemy.Ptr))
             {
-                Retarget(ptr, p1Ptr, p2Ptr, Reach(location, p1Location), Reach(location, p2Location));
+                // Version 12: every player with his distance to reach (player 1 first)
+                var candidates = new List<(IntPtr Pawn, float Reach)> { (p1Ptr, Reach(location, p1Location)) };
+                foreach (var k in extras)
+                {
+                    candidates.Add((s_xPtr[k], Reach(location, extraLocations[k])));
+                }
+                Retarget(ptr, candidates);
             }
 
-            if (s_sightHelp && alive && p2Ptr != IntPtr.Zero && d2 <= SightFallbackRange && d2 < d1)
+            if (s_sightHelp && alive && p2Ptr != IntPtr.Zero && d2 <= SightFallbackRange && d2 < d1 && !AO_Bosses.IsBoss(enemy.Ptr))
             {
                 try
                 {
@@ -936,7 +1045,7 @@ public class AO_P2World : Script
             {
                 try
                 {
-                    NearP2Line(enemy, ptr, p1Ptr, p2Ptr, d1, d2, now, ref nearLines);
+                    NearP2Line(enemy, ptr, k2, d1, d2, now, ref nearLines);
                 }
                 catch (Exception e)
                 {
@@ -950,7 +1059,7 @@ public class AO_P2World : Script
 
             if (s_report && Math.Min(d1, d2) <= ReportRange)
             {
-                var line = Describe(enemy, ptr, p1Ptr, p2Ptr, d1, d2, time, out var signature);
+                var line = Describe(enemy, ptr, d1, d2, time, out var signature);
                 var known = s_reported.TryGetValue(enemy.Ptr, out var last);
                 if ((!known || last.Signature != signature) && lines < MaxLinesPerUpdate)
                 {
@@ -1002,18 +1111,18 @@ public class AO_P2World : Script
             s_retargetsAtLastReport = s_retargets;
             if (p2Far && s_report)
             {
-                var report = $"near player 2: {nearP2} enemies, {asleepNearP2} asleep, {forcedNearP2} forced into stasis; help {(s_enabled ? "on" : "OFF")}, nearest player {(s_nearestPlayer ? "on" : "OFF")}";
+                var report = $"near the extra players far from player 1 ({string.Join(", ", farExtras.Select(k => $"P{k + 1}"))}): {nearP2} enemies, {asleepNearP2} asleep, {forcedNearP2} forced into stasis; help {(s_enabled ? "on" : "OFF")}, nearest player {(s_nearestPlayer ? "on" : "OFF")}";
                 if (report != s_lastReport || unforcedRecently > 0 || s_wokeNearP2 + s_sleptNearP2 > 0)
                 {
                     s_lastReport = report;
-                    Debug.Log($"AO_P2World: {report}; last 2 s: 'awake' answers for player 2 {keptRecently}, forced-stasis flags cleared for player 2 {unforcedRecently}, woke {s_wokeNearP2}, fell asleep {s_sleptNearP2}");
+                    Debug.Log($"AO_P2World: {report}; last 2 s: 'awake' answers for the extra players {keptRecently}, forced-stasis flags cleared for them {unforcedRecently}, woke {s_wokeNearP2}, fell asleep {s_sleptNearP2}");
                 }
             }
             s_wokeNearP2 = 0;
             s_sleptNearP2 = 0;
             if (s_report && s_idleChecksP2 + s_fallbackChecks > 0)
             {
-                Debug.Log($"AO_P2World: sight of player 2, last 2 s: game's idle checks for enemies watching player 2 {s_idleChecksP2} (said 'close' {s_idleCloseP2}), this script's own checks {s_fallbackChecks}, sight checks allowed by the game {s_losAllowed}, refused {s_losRefused}, done anyway {s_losForced}, saw player 2 {s_losSeen}; the enemies' own perception said None {s_visCounts[0]}, Suspect {s_visCounts[1]}, SlowSpot {s_visCounts[2]}, QuickSpot {s_visCounts[3]}, InstantSpot {s_visCounts[4]}; help {(s_sightHelp ? "on" : "OFF")}");
+                Debug.Log($"AO_P2World: sight of the extra players, last 2 s: game's idle checks for enemies watching one of them {s_idleChecksP2} (said 'close' {s_idleCloseP2}), this script's own checks {s_fallbackChecks}, sight checks allowed by the game {s_losAllowed}, refused {s_losRefused}, done anyway {s_losForced}, saw one of them {s_losSeen}; the enemies' own perception said None {s_visCounts[0]}, Suspect {s_visCounts[1]}, SlowSpot {s_visCounts[2]}, QuickSpot {s_visCounts[3]}, InstantSpot {s_visCounts[4]}; help {(s_sightHelp ? "on" : "OFF")}");
             }
             s_idleChecksP2 = s_idleCloseP2 = s_losAllowed = s_losRefused = s_losForced = s_losSeen = s_fallbackChecks = 0;
             Array.Clear(s_visCounts);
@@ -1041,11 +1150,12 @@ public class AO_P2World : Script
         s_perfUpdateTicks = s_perfDetourTicks = s_perfIdleTicks = s_perfDetourCalls = s_perfIdleCalls = s_perfFrames = 0;
     }
 
-    // Version 7: one line when an enemy near player 2 (and nearer to him than to player 1) changes state
-    static unsafe void NearP2Line(RBMPawnAI enemy, byte* ptr, IntPtr p1, IntPtr p2, float d1, float d2, long now, ref int lines)
+    // Version 7: one line when an enemy near player 2 (and nearer to him than to player 1) changes state.
+    // Version 12: near extra player k (the nearest one), named in the line.
+    static unsafe void NearP2Line(RBMPawnAI enemy, byte* ptr, int k, float d1, float d2, long now, ref int lines)
     {
         var asleep = (*(int*)(ptr + ActorFlagsA0) & 0x40) != 0;
-        var target = Who(*(IntPtr*)(ptr + PawnTargetPlayer), p1, p2);
+        var target = Who(*(IntPtr*)(ptr + PawnTargetPlayer));
         var inCombat = false;
         var parts = new System.Text.StringBuilder();
         var controller = *(byte**)(ptr + PawnController);
@@ -1065,7 +1175,7 @@ public class AO_P2World : Script
                     parts.Append(parts.Length > 0 ? "; " : "").Append(ClassName(behaviour.Ptr));
                     if (IsA(behaviour.Ptr, s_moveToClass))
                     {
-                        parts.Append($" watching {Who(*(IntPtr*)((byte*)behaviour.Ptr + BehaviourBatman), p1, p2)}");
+                        parts.Append($" watching {Who(*(IntPtr*)((byte*)behaviour.Ptr + BehaviourBatman))}");
                     }
                     if (behaviour is RBM2Behaviour_IdleConfig idle)
                     {
@@ -1096,20 +1206,20 @@ public class AO_P2World : Script
         s_nearLogged[enemy.Ptr] = (signature, now);
         lines++;
         s_nearLines++;
-        Debug.Log($"AO_P2World: [near P2] {ObjectName(enemy.Ptr)} {d2:F0} units from P2, {Distance(d1)} from P1: asleep {YesNo(asleep)}, target {target}, in a fight {YesNo(inCombat)}; behaviours: {parts}");
+        Debug.Log($"AO_P2World: [near P{k + 1}] {ObjectName(enemy.Ptr)} {d2:F0} units from P{k + 1}, {Distance(d1)} from P1: asleep {YesNo(asleep)}, target {target}, in a fight {YesNo(inCombat)}; behaviours: {parts}");
         if (s_nearLines == MaxNearLines)
         {
             Debug.Log("AO_P2World: [near P2] line limit reached for this session");
         }
     }
 
-    static unsafe string Describe(RBMPawnAI enemy, byte* ptr, IntPtr p1, IntPtr p2, float d1, float d2, float time, out string signature)
+    static unsafe string Describe(RBMPawnAI enemy, byte* ptr, float d1, float d2, float time, out string signature)
     {
         var asleep = (*(int*)(ptr + ActorFlagsA0) & 0x40) != 0;
         var flags = *(int*)(ptr + PawnFlags918);
         var forced = (flags & 0x200) != 0;
         var suspended = (flags & 0x10000100) != 0;
-        var target = Who(*(IntPtr*)(ptr + PawnTargetPlayer), p1, p2);
+        var target = Who(*(IntPtr*)(ptr + PawnTargetPlayer));
         var health = *(int*)(ptr + PawnHealth);
 
         var inCombat = false;
@@ -1130,7 +1240,7 @@ public class AO_P2World : Script
                 behaviours.Append(behaviours.Length > 0 ? ", " : "").Append(ClassName(behaviour));
                 if (IsA(behaviour, s_moveToClass))
                 {
-                    behaviours.Append($"(Batman={Who(*(IntPtr*)((byte*)behaviour + BehaviourBatman), p1, p2)})");
+                    behaviours.Append($"(Batman={Who(*(IntPtr*)((byte*)behaviour + BehaviourBatman))})");
                 }
             }
         }
@@ -1168,25 +1278,36 @@ public class AO_P2World : Script
         return MathF.Sqrt(d.X * d.X + d.Y * d.Y + ReachHeightFactor * ReachHeightFactor * d.Z * d.Z);
     }
 
-    // Version 6: keep the current player unless the other is clearly easier to reach
-    static IntPtr Choose(IntPtr current, IntPtr p1, IntPtr p2, float e1, float e2)
+    // Version 6: keep the current player unless another is clearly easier to reach.
+    // Version 12: among all players: the easiest to reach, if he beats the current one by the margin
+    static IntPtr Choose(IntPtr current, List<(IntPtr Pawn, float Reach)> players)
     {
-        if (current == p1)
+        var index = players.FindIndex(p => p.Pawn == current);
+        if (index < 0)
         {
-            return e2 + Math.Max(MinRetargetMargin, e1 * RetargetShare) < e1 ? p2 : p1;
+            return current; // not one of the players: the game's choice stays
         }
-        if (current == p2)
+        var currentReach = players[index].Reach;
+        var best = index;
+        for (var i = 0; i < players.Count; i++)
         {
-            return e1 + Math.Max(MinRetargetMargin, e2 * RetargetShare) < e2 ? p1 : p2;
+            if (players[i].Reach < players[best].Reach)
+            {
+                best = i;
+            }
         }
-        return current; // not one of the players: the game's choice stays
+        if (best != index && players[best].Reach + Math.Max(MinRetargetMargin, currentReach * RetargetShare) < currentReach)
+        {
+            return players[best].Pawn;
+        }
+        return current;
     }
 
-    // F8: the enemy's target player and its behaviours' Batman become the clearly easier-to-reach player
-    static unsafe void Retarget(byte* enemy, IntPtr p1, IntPtr p2, float e1, float e2)
+    // F8: the enemy's target player and its behaviours' Batman become the clearly easiest-to-reach player
+    static unsafe void Retarget(byte* enemy, List<(IntPtr Pawn, float Reach)> players)
     {
         var target = (IntPtr*)(enemy + PawnTargetPlayer);
-        var chosen = Choose(*target, p1, p2, e1, e2);
+        var chosen = Choose(*target, players);
         if (chosen != *target)
         {
             s_targetChanged.TryAdd((IntPtr)enemy, *target);
@@ -1208,7 +1329,7 @@ public class AO_P2World : Script
                 continue;
             }
             var batman = (IntPtr*)((byte*)behaviour + BehaviourBatman);
-            var chosenBatman = Choose(*batman, p1, p2, e1, e2);
+            var chosenBatman = Choose(*batman, players);
             if (chosenBatman != *batman)
             {
                 s_batmanChanged.TryAdd(behaviour, *batman);
@@ -1222,8 +1343,15 @@ public class AO_P2World : Script
     static unsafe void RestoreTargets()
     {
         var players = Game.GetEngine().GamePlayers;
-        var p1 = players.Count > 0 ? players[0].Actor?.Pawn?.Ptr ?? IntPtr.Zero : IntPtr.Zero;
-        var p2 = players.Count > 1 ? players[1].Actor?.Pawn?.Ptr ?? IntPtr.Zero : IntPtr.Zero;
+        // Version 12: every player's character
+        var playerPawns = new HashSet<IntPtr>();
+        for (var k = 0; k < players.Count && k < MaxPlayers; k++)
+        {
+            if (players[k]?.Actor?.Pawn?.Ptr is { } own && own != IntPtr.Zero)
+            {
+                playerPawns.Add(own);
+            }
+        }
         int targets = 0, batmen = 0;
         if (!Game.GetGameInfo().IsFrontend() && s_aiControllerClass != IntPtr.Zero)
         {
@@ -1235,7 +1363,7 @@ public class AO_P2World : Script
                 }
                 var ptr = (byte*)enemy.Ptr;
                 var target = (IntPtr*)(ptr + PawnTargetPlayer);
-                if (s_targetChanged.TryGetValue(enemy.Ptr, out var originalTarget) && (*target == p1 || *target == p2))
+                if (s_targetChanged.TryGetValue(enemy.Ptr, out var originalTarget) && playerPawns.Contains(*target))
                 {
                     *target = originalTarget;
                     targets++;
@@ -1253,7 +1381,7 @@ public class AO_P2World : Script
                     if (behaviour != IntPtr.Zero && s_batmanChanged.TryGetValue(behaviour, out var originalBatman))
                     {
                         var batman = (IntPtr*)((byte*)behaviour + BehaviourBatman);
-                        if (*batman == p1 || *batman == p2)
+                        if (playerPawns.Contains(*batman))
                         {
                             *batman = originalBatman;
                             batmen++;
@@ -1267,7 +1395,7 @@ public class AO_P2World : Script
         Debug.Log($"AO_P2World: nearest player: put back {targets} target players and {batmen} behaviour Batmen");
     }
 
-    static unsafe void LogPlayerList(IntPtr p1, IntPtr p2)
+    static unsafe void LogPlayerList()
     {
         var gri = Game.GetGameRI();
         if (gri is null)
@@ -1280,7 +1408,7 @@ public class AO_P2World : Script
         var text = new System.Text.StringBuilder();
         for (var i = 0; data != null && i < count && i < 8; i++)
         {
-            text.Append(i > 0 ? ", " : "").Append(Who(data[i], p1, p2));
+            text.Append(i > 0 ? ", " : "").Append(Who(data[i]));
         }
         var list = text.ToString();
         if (list != s_lastPlayerList)
@@ -1292,17 +1420,21 @@ public class AO_P2World : Script
 
     // ---------------------------------------------------------------- helpers
 
-    static string Who(IntPtr pawn, IntPtr p1, IntPtr p2)
+    // Version 12: "P1" to "P4" for a player's character (s_whoPlayers, set at each update), "none" or "other"
+    static string Who(IntPtr pawn)
     {
         if (pawn == IntPtr.Zero)
         {
             return "none";
         }
-        if (pawn == p1)
+        for (var k = 0; k < MaxPlayers; k++)
         {
-            return "P1";
+            if (s_whoPlayers[k] == pawn)
+            {
+                return $"P{k + 1}";
+            }
         }
-        return pawn == p2 ? "P2" : "other";
+        return "other";
     }
 
     static string YesNo(bool value) => value ? "yes" : "no";

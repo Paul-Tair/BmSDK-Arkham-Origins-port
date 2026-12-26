@@ -155,6 +155,13 @@ using BmSDK.Engine;
 //      between tests and places. The level-state check runs every 0.5 s instead of every 0.1 s.
 //  18. Version 13 (test 30; target: no frame slower than 1/60 s with two players): the [fps] line also
 //      gives the share and number of frames slower than 16.7 ms (under 60 fps).
+//  19. Version 14 (2.0, players 3 and 4): the world is loaded around every extra player (players 2, 3 and 4), not
+//      only player 2: each one's level box (or, while he is in none, the last box he was in) is found every half
+//      second, and the levels of all those boxes together are requested (a level two players need is asked for
+//      once). The safety limits are the same (120 requests of ours, octree and memory guards), so with players in
+//      three or four districts the guards may stop adding levels sooner; the log says so. Only player 1's touches
+//      of the level boxes reach the game, as before. The status line names each player's box, and the [fps] line
+//      gives the greatest distance between player 1 and another player.
 [Script]
 public class AO_Streaming : Script
 {
@@ -209,8 +216,8 @@ public class AO_Streaming : Script
     static long s_nextUpdate;
     static long s_nextLevelCheck;
     static string s_lastStatus = "";
-    // Version 10: the last level box player 2 was in, used while he is in none
-    static RLevelVolume? s_p2LastVolume;
+    // Version 10: the last level box player 2 was in, used while he is in none (version 14: each player's; index = player number - 1)
+    static readonly RLevelVolume?[] s_lastVolumes = new RLevelVolume?[4];
     static int s_touchSkipsLogged;
     static int s_requestLogs;
     static int s_levelLogs;
@@ -241,7 +248,7 @@ public class AO_Streaming : Script
 
     public override void Main()
     {
-        Debug.Log("AO_Streaming v13: loaded (loads the world around player 2, also his last level box while he is in none; F7 = on/off, on at start; hang report on; frame rate every 30 s)");
+        Debug.Log("AO_Streaming v14: loaded (loads the world around every extra player, up to 4 players, also his last level box while he is in none; F7 = on/off, on at start; hang report on; frame rate every 30 s)");
         try
         {
             Debug.Log($"AO_Streaming: hang report: {HangReport.Init()}");
@@ -542,9 +549,21 @@ public class AO_Streaming : Script
         var average = s_fpsFrameTicks * ms / frames;
         var players = Game.GetEngine().GamePlayers;
         var apart = "";
-        if (players.Count > 1 && players[0].Actor?.Pawn is { } p1 && players[1].Actor?.Pawn is { } p2)
+        if (players.Count > 1 && players[0].Actor?.Pawn is { } p1)
         {
-            apart = $"; players {System.Numerics.Vector3.Distance(p1.Location, p2.Location):F0} units apart";
+            // Version 14: the greatest distance from player 1 to another player
+            var farthest = -1f;
+            for (var k = 1; k < players.Count; k++)
+            {
+                if (players[k]?.Actor?.Pawn is { } other)
+                {
+                    farthest = Math.Max(farthest, System.Numerics.Vector3.Distance(p1.Location, other.Location));
+                }
+            }
+            if (farthest >= 0f)
+            {
+                apart = players.Count > 2 ? $"; farthest player {farthest:F0} units from P1" : $"; players {farthest:F0} units apart";
+            }
         }
         var windowSeconds = (now - s_fpsWindowStart) * ms / 1000.0;
         Debug.Log(
@@ -730,58 +749,82 @@ public class AO_Streaming : Script
 
         var players = Game.GetEngine().GamePlayers;
         var p1Pawn = players.Count > 0 ? players[0].Actor?.Pawn : null;
-        var p2Pawn = players.Count > 1 ? players[1].Actor?.Pawn : null;
-
         var p1Volume = p1Pawn is not null && p1Pawn.Health > 0 ? FindVolume(gri, p1Pawn) : null;
-        var p2Volume = p2Pawn is not null && p2Pawn.Health > 0 ? FindVolume(gri, p2Pawn) : null;
 
-        // Version 10: while player 2 is in no level box, keep asking for his last box's levels
-        RLevelVolume? requestVolume = p2Volume;
-        if (p2Pawn is null || players.Count < 2)
+        // Version 14: each extra player's level box; version 10's rule for each: while he is in no level box, his
+        // last box's levels are still asked for
+        var status = new System.Text.StringBuilder($"P1 in {Describe(p1Volume)}");
+        var events = new System.Text.StringBuilder($"P1 box {(p1Volume is null ? "none" : p1Volume.Level.ToString())}");
+        var requestVolumes = new List<RLevelVolume>();
+        for (var k = 1; k < s_lastVolumes.Length; k++)
         {
-            s_p2LastVolume = null;
-        }
-        else if (p2Volume is not null)
-        {
-            s_p2LastVolume = p2Volume;
-        }
-        else if (s_p2LastVolume is not null)
-        {
-            if (StillListed(gri, s_p2LastVolume))
+            var pawn = k < players.Count ? players[k]?.Actor?.Pawn : null;
+            var volume = pawn is not null && pawn.Health > 0 ? FindVolume(gri, pawn) : null;
+            RLevelVolume? requestVolume = volume;
+            if (pawn is null)
             {
-                requestVolume = s_p2LastVolume;
+                s_lastVolumes[k] = null;
             }
-            else
+            else if (volume is not null)
             {
-                s_p2LastVolume = null;
+                s_lastVolumes[k] = volume;
+            }
+            else if (s_lastVolumes[k] is { } last)
+            {
+                if (StillListed(gri, last))
+                {
+                    requestVolume = last;
+                }
+                else
+                {
+                    s_lastVolumes[k] = null;
+                }
+            }
+            if (k >= players.Count)
+            {
+                continue;
+            }
+            status.Append($"; P{k + 1} in {Describe(volume)}");
+            if (volume is null && requestVolume is not null)
+            {
+                status.Append($" (still asking for his last box {requestVolume.Level})");
+            }
+            events.Append($", P{k + 1} box {(volume is null ? "none" : volume.Level.ToString())}");
+            if (requestVolume is not null && !requestVolumes.Any(v => v.Ptr == requestVolume.Ptr))
+            {
+                requestVolumes.Add(requestVolume);
             }
         }
-
-        var status =
-            $"P1 in {Describe(p1Volume)}; P2 in {(players.Count > 1 ? Describe(p2Volume) : "(no player 2)")}"
-            + (p2Volume is null && requestVolume is not null ? $" (still asking for his last box {requestVolume.Level})" : "")
-            + $"; game's current box {Describe(gri.CurrentLevelVolume)}; late/far clean-up allowed={gri.bAllowLateAndFarLevelRefresh}";
-        if (status != s_lastStatus)
+        if (players.Count < 2)
         {
-            s_lastStatus = status;
-            Debug.Log($"AO_Streaming: {Stamp(Environment.TickCount64)} {status}");
-            AddEvent($"P1 box {(p1Volume is null ? "none" : p1Volume.Level.ToString())}, P2 box {(p2Volume is null ? "none" : p2Volume.Level.ToString())}");
+            status.Append("; (no player 2)");
+        }
+        status.Append($"; game's current box {Describe(gri.CurrentLevelVolume)}; late/far clean-up allowed={gri.bAllowLateAndFarLevelRefresh}");
+        var statusText = status.ToString();
+        if (statusText != s_lastStatus)
+        {
+            s_lastStatus = statusText;
+            Debug.Log($"AO_Streaming: {Stamp(Environment.TickCount64)} {statusText}");
+            AddEvent(events.ToString());
         }
 
         var desiredFull = new Dictionary<string, Request>(StringComparer.OrdinalIgnoreCase);
         var desiredLod = new Dictionary<string, Request>(StringComparer.OrdinalIgnoreCase);
-        // Player 2's box levels are always requested (version 8), also when player 1 is in the same
+        // The extra players' box levels are always requested (version 8), also when player 1 is in the same
         // box: then they stay loaded the moment player 1 leaves
-        if (s_loadAroundP2 && requestVolume is not null)
+        if (s_loadAroundP2)
         {
-            AddDesired(desiredFull, requestVolume.Level, null, 0f);
-            foreach (var info in requestVolume.OtherLevelsVisibleInfo)
+            foreach (var requestVolume in requestVolumes)
             {
-                AddDesired(desiredFull, info.LevelName, info.Borders, info.RoadHeight);
-            }
-            foreach (var info in requestVolume.OtherLevelLODsVisibleInfo)
-            {
-                AddDesired(desiredLod, info.LevelName, info.Borders, info.RoadHeight);
+                AddDesired(desiredFull, requestVolume.Level, null, 0f);
+                foreach (var info in requestVolume.OtherLevelsVisibleInfo)
+                {
+                    AddDesired(desiredFull, info.LevelName, info.Borders, info.RoadHeight);
+                }
+                foreach (var info in requestVolume.OtherLevelLODsVisibleInfo)
+                {
+                    AddDesired(desiredLod, info.LevelName, info.Borders, info.RoadHeight);
+                }
             }
         }
 
@@ -1107,7 +1150,7 @@ public class AO_Streaming : Script
             {
                 gri.AddStreamingLevelRequest(request.LevelName, originator, false, Vector3.Zero, borders, request.RoadHeight);
             }
-            LogRequest($"asked for {kind} level {key} (for player 2)");
+            LogRequest($"asked for {kind} level {key} (for the extra players)");
         }
     }
 
@@ -1248,7 +1291,7 @@ public class AO_Streaming : Script
         s_touchSkipsLogged++;
         if (s_touchSkipsLogged <= LogLimit)
         {
-            Debug.Log($"AO_Streaming: {Stamp(Environment.TickCount64)} player 2 {what} level box {volume.Level} - not passed to the game (only player 1 switches boxes)");
+            Debug.Log($"AO_Streaming: {Stamp(Environment.TickCount64)} an extra player {what} level box {volume.Level} - not passed to the game (only player 1 switches boxes)");
         }
     }
 

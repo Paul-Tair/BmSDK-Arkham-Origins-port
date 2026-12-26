@@ -68,6 +68,12 @@ using BmSDK.Engine;
 // set to the maximum with SetArmourCurrent (once a second check, logged); a level of 0 or more is the game's
 // and is left alone. The version 4 rule stays: if player 2's maximum differs from player 1's (above 0), it
 // becomes player 1's (SetArmourMaximum), and his level is set with SetArmourCurrent.
+//
+// Version 6 (2.0, players 3 and 4): everything above, written for "the other player", now covers every player
+// (up to 4): when the game refills one player, every other player gets the same refill (or what he is missing,
+// whichever is larger), each waiting for his own fight to end; the fallback after a won fight is per player; and
+// the armour rules for player 2 apply to players 3 and 4 too (their maximum follows player 1's, a level of -1 is
+// filled). With two players it does exactly what version 5 did.
 [Script]
 public class AO_Health : Script
 {
@@ -78,6 +84,7 @@ public class AO_Health : Script
     const long FallbackDelayMs = 10000;
     const long FallbackRetryMs = 3000;
     const int MaxLogLines = 400;
+    const int MaxPlayers = 4;
 
     static bool s_enabled = true;
     static bool s_mirroring;
@@ -85,28 +92,28 @@ public class AO_Health : Script
     static int s_logLines;
     static bool s_errorLogged;
 
-    static readonly string[] s_lastSignature = { "", "" };
-    static readonly IntPtr[] s_lastPawn = new IntPtr[2];
+    static readonly string[] s_lastSignature = { "", "", "", "" };
+    static readonly IntPtr[] s_lastPawn = new IntPtr[MaxPlayers];
 
     // A refill waiting for that player's own fight to end
-    static readonly int[] s_pendingAmount = new int[2];
-    static readonly long[] s_pendingSince = new long[2];
-    static readonly string[] s_pendingReason = { "", "" };
-    static readonly long[] s_quietSince = new long[2];
+    static readonly int[] s_pendingAmount = new int[MaxPlayers];
+    static readonly long[] s_pendingSince = new long[MaxPlayers];
+    static readonly string[] s_pendingReason = { "", "", "", "" };
+    static readonly long[] s_quietSince = new long[MaxPlayers];
 
     // Fallback after a won fight: when it is due (0 = not due)
-    static readonly long[] s_fallbackDue = new long[2];
-    static readonly long[] s_fallbackSet = new long[2];
+    static readonly long[] s_fallbackDue = new long[MaxPlayers];
+    static readonly long[] s_fallbackSet = new long[MaxPlayers];
 
-    // Version 4: player 2's armour follows player 1's unlocked armour level
+    // Version 4: the extra players' armour follows player 1's unlocked armour level
     const long ArmourCheckMs = 1000;
     static long s_nextArmourCheck;
-    static IntPtr s_armourReportedFor;
+    static readonly IntPtr[] s_armourReportedFor = new IntPtr[MaxPlayers];
     static int s_armourLogs;
 
     public override void Main()
     {
-        Debug.Log("AO_Health v5: loaded (the game's health-and-armour refill for both players, each filled completely; player 2's armour follows player 1's unlocked armour level and is filled when the game leaves it at -1; F2 = on/off, on at start)");
+        Debug.Log("AO_Health v6: loaded (the game's health-and-armour refill for every player, up to 4, each filled completely; the extra players' armour follows player 1's unlocked armour level and is filled when the game leaves it at -1; F2 = on/off, on at start)");
     }
 
     public override void OnKeyDown(Keys key)
@@ -118,7 +125,7 @@ public class AO_Health : Script
         s_enabled = !s_enabled;
         if (!s_enabled)
         {
-            for (var i = 0; i < 2; i++)
+            for (var i = 0; i < MaxPlayers; i++)
             {
                 s_pendingSince[i] = 0;
                 s_pendingAmount[i] = 0;
@@ -160,7 +167,14 @@ public class AO_Health : Script
             Log($"the game refills {PlayerName(player)} (RestoreHealthAndArmour({HealthToRecover})): {before} -> {State(self)}");
             if (s_enabled && player >= 0 && PlayerCount() > 1 && HealthToRecover > 0)
             {
-                Mirror(1 - player, HealthToRecover, $"the game refilled {PlayerName(player)}", now);
+                // Version 6: every other player, not only "the other one"
+                for (var j = 0; j < PlayerCount() && j < MaxPlayers; j++)
+                {
+                    if (j != player)
+                    {
+                        Mirror(j, HealthToRecover, $"the game refilled {PlayerName(player)}", now);
+                    }
+                }
             }
         }
         catch (Exception e)
@@ -177,7 +191,7 @@ public class AO_Health : Script
         {
             var player = ControllerIndex(self);
             Log($"the game says a fight is over for {PlayerName(player)} (won={BatmanWasVictorious}). {BothStates()}");
-            if (s_enabled && BatmanWasVictorious && player >= 0)
+            if (s_enabled && BatmanWasVictorious && player >= 0 && player < MaxPlayers)
             {
                 var now = Environment.TickCount64;
                 if (s_fallbackDue[player] == 0)
@@ -224,7 +238,7 @@ public class AO_Health : Script
                 Reset();
                 return;
             }
-            for (var i = 0; i < 2; i++)
+            for (var i = 0; i < PlayerCount() && i < MaxPlayers; i++)
             {
                 Check(i, now);
             }
@@ -240,27 +254,37 @@ public class AO_Health : Script
         }
     }
 
-    // Version 4: player 2's armour maxima from player 1's unlocked levels (Robin's own values for that level).
+    // Version 4: the extra players' armour maxima from player 1's unlocked levels (their own values for that level).
+    // Version 6: players 2 to 4, each in turn.
     static void SyncArmour()
     {
+        for (var k = 1; k < PlayerCount() && k < MaxPlayers; k++)
+        {
+            SyncArmour(k);
+        }
+    }
+
+    static void SyncArmour(int k)
+    {
         var p1 = PlayerPawn(0);
-        var p2 = PlayerPawn(1);
+        var p2 = PlayerPawn(k);
+        var name = PlayerName(k);
         if (p1 is null || p2 is null || p1.Health <= 0 || p2.Health <= 0)
         {
             return;
         }
         var p1Maxima = p1.CurrentArmourMaxima;
-        if (s_armourReportedFor != p2.Ptr)
+        if (s_armourReportedFor[k] != p2.Ptr)
         {
-            s_armourReportedFor = p2.Ptr;
+            s_armourReportedFor[k] = p2.Ptr;
             Log($"armour: P1 {ClassOf(p1)}: levels [{Ints(p1.CurrentArmourLevels)}], maxima [{Ints(p1Maxima)}], upgrade lists combat [{Ints(p1.MeleeArmourUpgrades)}] ballistic [{Ints(p1.BallisticArmourUpgrades)}], health {p1.Health}/{p1.MaxHealth} (list [{Ints(p1.HealthUpgrades)}]); "
-                + $"P2 {ClassOf(p2)}: levels [{Ints(p2.CurrentArmourLevels)}], maxima [{Ints(p2.CurrentArmourMaxima)}], upgrade lists combat [{Ints(p2.MeleeArmourUpgrades)}] ballistic [{Ints(p2.BallisticArmourUpgrades)}], health {p2.Health}/{p2.MaxHealth} (list [{Ints(p2.HealthUpgrades)}])");
+                + $"{name} {ClassOf(p2)}: levels [{Ints(p2.CurrentArmourLevels)}], maxima [{Ints(p2.CurrentArmourMaxima)}], upgrade lists combat [{Ints(p2.MeleeArmourUpgrades)}] ballistic [{Ints(p2.BallisticArmourUpgrades)}], health {p2.Health}/{p2.MaxHealth} (list [{Ints(p2.HealthUpgrades)}])");
         }
         for (var t = 0; t < 2; t++)
         {
             if (t >= p1Maxima.Count || p1Maxima[t] <= 0)
             {
-                continue; // player 1 has no armour of this kind: player 2 gets none either
+                continue; // player 1 has no armour of this kind: this player gets none either
             }
             var want = p1Maxima[t];
             var maxima = p2.CurrentArmourMaxima;
@@ -290,7 +314,7 @@ public class AO_Health : Script
             var after = t < levels.Count ? levels[t].ToString() : "not stored";
             if (s_armourLogs++ < 20)
             {
-                Log($"armour: P2's {kind} armour {current}/{have} -> {after}/{want} (P1's maximum {want})");
+                Log($"armour: {name}'s {kind} armour {current}/{have} -> {after}/{want} (P1's maximum {want})");
             }
         }
     }
@@ -309,7 +333,7 @@ public class AO_Health : Script
 
     static void Reset()
     {
-        for (var i = 0; i < 2; i++)
+        for (var i = 0; i < MaxPlayers; i++)
         {
             s_pendingSince[i] = 0;
             s_pendingAmount[i] = 0;
@@ -542,11 +566,16 @@ public class AO_Health : Script
     static string State(RPawnPlayer pawn) =>
         $"health {pawn.Health}/{pawn.MaxHealth}, combat armour {Armour(pawn, 0)}, ballistic armour {Armour(pawn, 1)}";
 
+    // Version 6: every player's state (the name is from version 1, when there were two)
     static string BothStates()
     {
-        var p1 = PlayerPawn(0);
-        var p2 = PlayerPawn(1);
-        return $"P1 {(p1 is null ? "none" : State(p1))}; P2 {(p2 is null ? "none" : State(p2))}";
+        var parts = new List<string>();
+        for (var i = 0; i < Math.Max(2, PlayerCount()) && i < MaxPlayers; i++)
+        {
+            var pawn = PlayerPawn(i);
+            parts.Add($"{PlayerName(i)} {(pawn is null ? "none" : State(pawn))}");
+        }
+        return string.Join("; ", parts);
     }
 
     static void Log(string text)

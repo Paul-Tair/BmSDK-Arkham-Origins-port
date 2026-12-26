@@ -5,6 +5,34 @@ using BmSDK.Engine;
 
 // Arkham Origins split-screen project - Robin's own combat animations for player 2 (version 5, test 51).
 //
+// Version 6a (test 14: Deathstroke got his own unarmed moves, but his pipe, knife, shield and rifle moves stayed
+// Batman's): (1) the sets of a package this script loads are kept out of the game's clean-up at once (before,
+// nothing used them until an enemy asked, and the game's garbage collection had freed them by then: "loaded, but
+// none of its sets were found"); a package that still fails is tried again in the next map; (2) enemies set up
+// before a character's sets were in had given him Batman's sets, which stayed in his lists beside his own; when
+// his pairs become ready, Batman's are taken out of his lists with the game's own RemovePairedAnimset and his
+// own put in (see CatchUp).
+//
+// Version 6 (2.0 test 13: player 3's Deathstroke did Batman's lead-pipe disarm while holding his staff; the Joker
+// used Batman's moves too): the same as for Robin, for every extra player's character that has entries of its own
+// in the enemies' lists. Test 13's log shows those entries on this install: Deathstroke (sets DK_..., packages
+// Anim_DeathStroke_TG*_Com in BMGame\CookedPCConsole), the Joker (JK_..., Anim_Joker_TG_Com / TGKnife / TGShield,
+// same folder), Bruce Wayne of the Initiation DLC (NB_..., Anim_NinjaBruce_TG*_Com in DLC\237619), Robin (RB_...,
+// the Robin mod). A player character's own entries are found by its acronym (its character data's
+// CharacterAcronym, the same one the HUD uses): the entries whose player sets carry it (DK_TG_Counter,
+// TG_DK_WeaponDestroy). Everything below works per character: the pairs are kept per acronym, an enemy's
+// aerial and beatdown sets follow whichever character attacks it (and go back to the enemy's own for Batman),
+// and each character's packages are loaded early in a map where he plays, between frames, one at a time.
+// Nothing changes while player 1 is not Batman, or for a player with player 1's own character. Robin's moves
+// work exactly as before. (The file keeps its name so an update replaces it.)
+//
+// Version 5c (logging only): each enemy class's whole paired-animation list is logged once (character, package,
+// first player sets), to find the entries other characters (Deathstroke, Joker) have.
+//
+// Version 5b (2.0): players 3 and 4 can be Robin too (AO_Robin v5 puts their characters in slots 2 and 3).
+// Everything below already goes by the character's class (any Robin-class player character while player 1 is
+// not Robin), so the only change is that Robin's enemy sets are also prepared when slot 2 or 3 holds Robin.
+//
 // Version 5 (test 51: the game crashed right after the Batwing fast-travel scene from the Batcave, as the
 // open world loaded; the story play-through before it had crashes at the end of about half the
 // pre-rendered cutscenes, which also load a new area): the crash report shows the game's package loading
@@ -119,7 +147,8 @@ using BmSDK.Engine;
 [Script]
 public class AO_RobinCombat : Script
 {
-    const int LogLimit = 600;
+    const int LogLimit = 700;
+    static int s_entryLogs;
     const int PerKind = 20;
 
     // RPawnVillain.PlayerPairedAnimsetPackageDefs (+3628) and RBMWeapon.PlayerPairedAnimsetPackageDefs
@@ -143,28 +172,42 @@ public class AO_RobinCombat : Script
         public int Flags;
     }
 
+    // Version 6: one per enemy (or weapon) class and character
     sealed class Source
     {
-        public bool HasRobin;
-        public readonly Dictionary<string, AnimSet> RobinProperties = new();
+        public bool HasSets;
+        public readonly Dictionary<string, AnimSet> Properties = new();
     }
+
+    // Version 6: the characters this script knows by acronym (RAddContentPlayerCharacter.CharacterAcronym) and the
+    // file names of their enemy-animation packages (looked for under SinglePlayer\DLC and BMGame\CookedPCConsole).
+    // Any other character with an entry of its own in the enemies' lists (its sets named <acronym>_...) is handled
+    // too, without the early loading.
+    static readonly Dictionary<string, string> PackageFiles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["RB"] = "Anim_Robin_TG*_Com_SF.upk",
+        ["DK"] = "Anim_DeathStroke_TG*_Com_SF.upk",
+        ["JK"] = "Anim_Joker_TG*_Com_SF.upk",
+        ["NB"] = "Anim_NinjaBruce_TG*_Com_SF.upk",
+    };
+    const string BaseAcronym = "BM"; // the story's player 1, whose entry the game registers for everyone
 
     static int s_logs;
     static readonly Dictionary<string, int> s_counts = new();
-    static readonly Dictionary<string, Source> s_sources = new();                               // by enemy or weapon class
-    static readonly Dictionary<string, (AnimSet Player, AnimSet Villain)> s_pairs = new();      // Batman's player set path -> Robin's pair
-    static readonly Dictionary<string, bool> s_packages = new(StringComparer.OrdinalIgnoreCase); // Robin package -> its sets are available
+    static readonly Dictionary<string, Source> s_sources = new();                               // by "<enemy or weapon class>|<acronym>"
+    static readonly Dictionary<string, (AnimSet Player, AnimSet Villain)> s_pairs = new();      // "<acronym>|<Batman's player set path>" -> that character's pair
+    static readonly Dictionary<string, bool> s_packages = new(StringComparer.OrdinalIgnoreCase); // package -> its sets are available
     static readonly HashSet<IntPtr> s_rooted = new();
     static readonly HashSet<string> s_keptLogged = new();
     static readonly HashSet<string> s_namesLogged = new();
-    static readonly Dictionary<(IntPtr Source, string Property), (AnimSet? Original, AnimSet Robin)> s_swapped = new(); // enemy or weapon property -> its own set and Robin's
+    static readonly Dictionary<(IntPtr Source, string Property), (AnimSet? Original, AnimSet Swapped)> s_swapped = new(); // enemy or weapon property -> its own set and the one given to it
     static long s_nextPoll;
     static long s_reportAt;
     static bool s_reportedAfterMove;
     static IntPtr s_world;
     static IntPtr s_scannedWorld;
     static readonly Dictionary<IntPtr, IntPtr> s_lastQueued = new();                             // pawn -> animation last seen queued during an aerial attack
-    static readonly HashSet<(IntPtr, IntPtr)> s_compared = new();                                // (Robin set, Batman set) compared
+    static readonly HashSet<(IntPtr, IntPtr)> s_compared = new();                                // (character's set, Batman's set) compared
     static readonly Queue<(AnimSet Robin, AnimSet Batman)> s_toCompare = new();
     static readonly Queue<(string Package, string Why)> s_loadQueue = new();                     // version 4: loaded in OnTick, one at a time
     static readonly HashSet<string> s_queuedPackages = new(StringComparer.OrdinalIgnoreCase);
@@ -176,7 +219,7 @@ public class AO_RobinCombat : Script
 
     public override void Main()
     {
-        Debug.Log("AO_RobinCombat v5: loaded (player 2's Robin gets Robin's paired combat animations: counters, takedowns, beatdown, ground takedown, aerial attack; the enemy's aerial and beatdown sets follow the attacker; logs the animations an aerial attack queues; Robin's packages are loaded between frames, never inside a game call)");
+        Debug.Log("AO_RobinCombat v6a: loaded (each extra player's Robin, Deathstroke, Joker or Bruce Wayne gets his own paired combat animations: counters, takedowns, weapon breaks, beatdown, ground takedown, aerial attack; the enemy's aerial and beatdown sets follow the attacker; their packages are loaded between frames, never inside a game call)");
     }
 
     static void Log(string text)
@@ -196,30 +239,79 @@ public class AO_RobinCombat : Script
         return n < limit;
     }
 
-    // ---------------------------------------------------------------- who is Robin
+    // ---------------------------------------------------------------- whose moves
 
-    // A Robin-class character while slot 0 (player 1's) is not Robin: player 2's Robin in story mode.
-    static bool IsOurRobin(GameObject? pawn)
+    // Version 6 (was "is it our Robin"): the acronym of the character whose own moves this player character should
+    // get ("RB", "DK", "JK", "NB", ...), or null when the game's (Batman's) are right: not a player character, the
+    // same character as player 1, or player 1 is not Batman (then the game registers another entry and this script
+    // leaves everything alone).
+    static string? OwnAcronym(GameObject? pawn)
     {
-        if (pawn?.Class is not { } cls || !cls.Name.ToString().Contains("Robin", StringComparison.OrdinalIgnoreCase))
+        if (pawn is not RPawnPlayerCombat || pawn.Class is not { } cls)
         {
-            return false;
+            return null;
         }
-        return !Slot0IsRobin();
+        var slot0 = Game.GetGameRI().PlayerCharacters_0.CharacterData;
+        var baseAcronym = slot0?.CharacterAcronym.ToString() ?? "";
+        if (!baseAcronym.Equals(BaseAcronym, StringComparison.OrdinalIgnoreCase) || slot0?.PlayerClass?.Ptr == cls.Ptr)
+        {
+            return null;
+        }
+        var acronym = AcronymOfClass(cls);
+        return string.IsNullOrEmpty(acronym) || acronym.Equals(BaseAcronym, StringComparison.OrdinalIgnoreCase) ? null : acronym;
     }
 
-    static bool Slot0IsRobin()
+    static readonly Dictionary<IntPtr, string> s_acronyms = new();
+
+    // The acronym of the character data (GRI slot) whose player class this is; "" if none.
+    static string AcronymOfClass(Class cls)
     {
-        var slot0Class = Game.GetGameRI().PlayerCharacters_0.CharacterData?.PlayerClass;
-        return slot0Class is not null && slot0Class.Name.ToString().Contains("Robin", StringComparison.OrdinalIgnoreCase);
+        if (s_acronyms.TryGetValue(cls.Ptr, out var known))
+        {
+            return known;
+        }
+        var result = "";
+        var slots = Game.GetGameRI().PlayerCharacters;
+        for (var i = 0; i < slots.Count; i++)
+        {
+            var data = slots[i].CharacterData;
+            if (data?.PlayerClass is { } playerClass && playerClass.Ptr == cls.Ptr)
+            {
+                result = data.CharacterAcronym.ToString() ?? "";
+                break;
+            }
+        }
+        if (result.Length > 0)
+        {
+            s_acronyms[cls.Ptr] = result; // cleared with each map (slots can change between maps)
+        }
+        return result;
     }
 
-    // AO_Robin has put Robin in slot 1 (story mode): Robin's sets are worth preparing.
-    static bool RobinComing()
+    // The characters of slots 1 to 3 (players 2 to 4, AO_Robin) that are not player 1's, while player 1 is Batman:
+    // their sets are worth preparing. Version 5b: slots 2 and 3 too. Version 6: any character, not only Robin.
+    static List<string> ComingAcronyms()
     {
+        var result = new List<string>();
         var gri = Game.GetGameRI();
-        var slot1Class = gri.PlayerCharacters_1.CharacterData?.PlayerClass;
-        return slot1Class is not null && slot1Class.Name.ToString().Contains("Robin", StringComparison.OrdinalIgnoreCase) && !Slot0IsRobin();
+        var slot0 = gri.PlayerCharacters_0.CharacterData;
+        if (!(slot0?.CharacterAcronym.ToString() ?? "").Equals(BaseAcronym, StringComparison.OrdinalIgnoreCase))
+        {
+            return result;
+        }
+        foreach (var data in new[] { gri.PlayerCharacters_1.CharacterData, gri.PlayerCharacters_2.CharacterData, gri.PlayerCharacters_3.CharacterData })
+        {
+            if (data?.PlayerClass is null || data.PlayerClass.Ptr == slot0!.PlayerClass?.Ptr)
+            {
+                continue;
+            }
+            var acronym = data.CharacterAcronym.ToString() ?? "";
+            if (acronym.Length > 0 && !acronym.Equals(BaseAcronym, StringComparison.OrdinalIgnoreCase) && !result.Contains(acronym, StringComparer.OrdinalIgnoreCase))
+            {
+                result.Add(acronym);
+            }
+        }
+        return result;
     }
 
     static string Who(GameObject? pawn)
@@ -236,19 +328,22 @@ public class AO_RobinCombat : Script
                 return $"P{i + 1}";
             }
         }
-        return IsOurRobin(pawn) ? "Robin (not possessed yet)" : $"{NameOf(pawn)} (not a player's)";
+        return OwnAcronym(pawn) is { } acronym ? $"{acronym} (not possessed yet)" : $"{NameOf(pawn)} (not a player's)";
     }
 
-    // ---------------------------------------------------------------- 1. reading an enemy's list and loading Robin's sets
+    // "P2 (DK)": the player and the character whose moves he gets
+    static string WhoAs(GameObject? pawn, string acronym) => $"{Who(pawn)} ({acronym})";
+
+    // ---------------------------------------------------------------- 1. reading an enemy's list and loading each character's sets
 
     [Redirect(typeof(RPawnVillain), nameof(RPawnVillain.RegisterPairedAnimsets))]
     public static void VillainRegisterRedirect(RPawnVillain self, AnimSet PlayerAnimset, AnimSet VillainAnimSet)
     {
         try
         {
-            if (RobinComing())
+            foreach (var acronym in ComingAcronyms())
             {
-                Prepare(self);
+                Prepare(self, acronym);
             }
         }
         catch (Exception e)
@@ -263,9 +358,9 @@ public class AO_RobinCombat : Script
     {
         try
         {
-            if (RobinComing())
+            foreach (var acronym in ComingAcronyms())
             {
-                Prepare(self);
+                Prepare(self, acronym);
             }
         }
         catch (Exception e)
@@ -282,16 +377,18 @@ public class AO_RobinCombat : Script
         _ => IntPtr.Zero,
     };
 
-    // Reads the source's list once per class (per session) and makes Robin's sets ready.
-    static Source? Prepare(GameObject source)
+    // Reads the source's list once per class and character (per session) and makes that character's sets ready.
+    // Version 6: any character (by acronym), not only Robin.
+    static Source? Prepare(GameObject source, string acronym)
     {
         var cls = ClassName(source);
-        if (s_sources.TryGetValue(cls, out var known))
+        var sourceKey = $"{cls}|{acronym}";
+        if (s_sources.TryGetValue(sourceKey, out var known))
         {
             return known;
         }
         var result = new Source();
-        s_sources[cls] = result;
+        s_sources[sourceKey] = result;
         var address = DefsAddress(source);
         if (address == IntPtr.Zero)
         {
@@ -300,75 +397,108 @@ public class AO_RobinCombat : Script
         var defs = ReadDefs(address);
         if (defs is null)
         {
-            Log($"{cls}: its paired-animation list could not be read; Robin keeps the game's sets against it");
+            Log($"{cls}: its paired-animation list could not be read; {acronym} keeps the game's sets against it");
             return result;
         }
-        var robin = defs.FirstOrDefault(d => d.Character == "Robin");
-        if (robin is null)
+        // Version 5c: every entry of each list, once per class
+        if (s_entryLogs < 40 && s_listsLogged.Add(cls))
         {
-            Log($"{cls}: no Robin entry in its paired-animation list ({defs.Count} entries: {string.Join(", ", defs.Select(d => d.Character))}); Robin keeps the game's sets against it");
-            return result;
+            s_entryLogs++;
+            Log($"{cls}: paired-animation list ({defs.Count} entries): {string.Join("; ", defs.Select(d => $"{d.Character} [{d.Package}] {string.Join("/", d.PlayerSets.Take(4))}"))}");
         }
-        if (!EnsureLoaded(robin, cls, out var pending))
+        // the character's own entries: their player sets carry its acronym (RB_TG_Counter, TG_DK_WeaponDestroy)
+        var own = defs.Where(d => !d.Character.Equals("Batman", StringComparison.OrdinalIgnoreCase) && d.PlayerSets.Any(set => HasToken(set, acronym))).ToList();
+        if (own.Count == 0)
         {
-            if (pending)
+            if (Count($"no entry {acronym}", 10))
             {
-                s_sources.Remove(cls); // read again at its next registration or move, once the package is in
+                Log($"{cls}: no {acronym} entry in its paired-animation list ({defs.Count} entries: {string.Join(", ", defs.Select(d => d.Character))}); {acronym} keeps the game's sets against it");
             }
             return result;
         }
+        var anyPending = false;
+        var ready = new List<PairDef>();
+        foreach (var entry in own)
+        {
+            if (EnsureLoaded(entry, acronym, cls, out var pending))
+            {
+                ready.Add(entry);
+            }
+            else if (!pending && s_failedThisMap.Contains(entry.Package))
+            {
+                s_retryKeys.Add(sourceKey); // version 6a
+            }
+            anyPending |= pending;
+        }
+        if (anyPending)
+        {
+            s_sources.Remove(sourceKey); // read again at its next registration or move, once the package is in
+            return result;
+        }
+        if (ready.Count == 0)
+        {
+            return result;
+        }
 
-        // the pairs: Batman's player set -> Robin's player set and enemy set for the same move
+        // the pairs: Batman's player set -> the character's player set and enemy set for the same move
         var pairsText = new List<string>();
-        foreach (var batman in defs.Where(d => d.Character == "Batman"))
+        foreach (var batman in defs.Where(d => d.Character.Equals("Batman", StringComparison.OrdinalIgnoreCase)))
         {
             for (var i = 0; i < batman.PlayerSets.Count; i++)
             {
-                var role = Role(batman.PlayerSets[i], "BM");
-                var j = robin.PlayerSets.FindIndex(r => Role(r, "RB") == role);
-                if (j < 0 || j >= robin.VillainSets.Count)
-                {
-                    continue;
-                }
-                var key = $"{batman.Package}.Code.{batman.PlayerSets[i]}";
+                var role = Role(batman.PlayerSets[i], BaseAcronym);
+                var key = $"{acronym}|{batman.Package}.Code.{batman.PlayerSets[i]}";
                 if (s_pairs.ContainsKey(key))
                 {
                     continue;
                 }
-                var player = FindSet(robin.Package, robin.PlayerSets[j]);
-                var villain = FindSet(robin.Package, robin.VillainSets[j]);
-                if (player is null || villain is null)
+                foreach (var entry in ready)
                 {
-                    pairsText.Add($"{batman.PlayerSets[i]} -> {robin.PlayerSets[j]} / {robin.VillainSets[j]} not found");
-                    continue;
+                    var j = entry.PlayerSets.FindIndex(r => Role(r, acronym) == role);
+                    if (j < 0 || j >= entry.VillainSets.Count)
+                    {
+                        continue;
+                    }
+                    var player = FindSet(entry.Package, entry.PlayerSets[j]);
+                    var villain = FindSet(entry.Package, entry.VillainSets[j]);
+                    if (player is null || villain is null)
+                    {
+                        pairsText.Add($"{batman.PlayerSets[i]} -> {entry.PlayerSets[j]} / {entry.VillainSets[j]} not found");
+                        continue;
+                    }
+                    Keep(player);
+                    Keep(villain);
+                    s_pairs[key] = (player, villain);
+                    s_catchUp.Add(acronym); // version 6a: players who already got Batman's set for this move swap it now
+                    pairsText.Add($"{batman.PlayerSets[i]} -> {PathOf(player)} + {PathOf(villain)}");
+                    LogNames(player);
+                    LogNames(villain);
+                    break;
                 }
-                Keep(player);
-                Keep(villain);
-                s_pairs[key] = (player, villain);
-                pairsText.Add($"{batman.PlayerSets[i]} -> {PathOf(player)} + {PathOf(villain)}");
-                LogNames(player);
-                LogNames(villain);
             }
         }
 
         // the properties (an ordinary assignment, op 0; a later one wins, as the list is applied in order)
         var propsText = new List<string>();
-        foreach (var (property, set, op) in robin.Properties)
+        foreach (var entry in ready)
         {
-            if (op != 0)
+            foreach (var (property, set, op) in entry.Properties)
             {
-                continue;
+                if (op != 0)
+                {
+                    continue;
+                }
+                var found = FindSet(entry.Package, set);
+                if (found is null)
+                {
+                    propsText.Add($"{property}={set} not found");
+                    continue;
+                }
+                Keep(found);
+                result.Properties[property] = found;
             }
-            var found = FindSet(robin.Package, set);
-            if (found is null)
-            {
-                propsText.Add($"{property}={set} not found");
-                continue;
-            }
-            Keep(found);
-            result.RobinProperties[property] = found;
         }
-        foreach (var (property, set) in result.RobinProperties)
+        foreach (var (property, set) in result.Properties)
         {
             propsText.Add($"{property}={PathOf(set)}");
             LogNames(set);
@@ -378,10 +508,16 @@ public class AO_RobinCombat : Script
                 LogNames(batmanSet);
             }
         }
-        result.HasRobin = true;
-        Log($"{cls}: Robin's pairs ready: {(pairsText.Count > 0 ? string.Join("; ", pairsText) : "none new")}; Robin's properties: {(propsText.Count > 0 ? string.Join("; ", propsText) : "none")}");
+        result.HasSets = true;
+        Log($"{cls}: {acronym}'s pairs ready: {(pairsText.Count > 0 ? string.Join("; ", pairsText) : "none new")}; {acronym}'s properties: {(propsText.Count > 0 ? string.Join("; ", propsText) : "none")}");
         return result;
     }
+
+    static readonly HashSet<string> s_listsLogged = new();
+
+    // "TG_DK_WeaponDestroy" has the token "DK"
+    static bool HasToken(string setName, string acronym)
+        => setName.Split('_').Any(part => part.Equals(acronym, StringComparison.OrdinalIgnoreCase));
 
     // The enemy's or weapon's current set in one of the properties this script uses.
     static AnimSet? CurrentValue(GameObject source, string property) => (source, property) switch
@@ -396,7 +532,7 @@ public class AO_RobinCombat : Script
         _ => null,
     };
 
-    // The set the enemy or weapon had before this script gave it Robin's (its current one if not changed).
+    // The set the enemy or weapon had before this script gave it another character's (its current one if not changed).
     static AnimSet? OriginalValue(GameObject source, string property)
         => s_swapped.TryGetValue((source.Ptr, property), out var saved) ? saved.Original : CurrentValue(source, property);
 
@@ -413,9 +549,11 @@ public class AO_RobinCombat : Script
         }
     }
 
-    // One of the enemy's (or weapon's) sets follows the character attacking it: Robin's for player 2's Robin,
-    // its own again for anyone else. Both sets are kept out of the game's clean-up while one is set aside.
-    static void Follow(GameObject? source, string property, bool robin, GameObject? attacker, string what)
+    // One of the enemy's (or weapon's) sets follows the character attacking it: that character's own set for an
+    // extra player's Robin, Deathstroke, Joker or Bruce Wayne (acronym), its own again for anyone else (acronym
+    // null), or for a character that has no set for it. Both sets are kept out of the game's clean-up while one is
+    // set aside. Version 6: any character; the enemy's own set is always the one put back.
+    static void Follow(GameObject? source, string property, string? acronym, GameObject? attacker, string what)
     {
         if (source is null)
         {
@@ -423,34 +561,36 @@ public class AO_RobinCombat : Script
         }
         var current = CurrentValue(source, property);
         var key = (source.Ptr, property);
-        if (robin)
+        var swapped = s_swapped.TryGetValue(key, out var saved) && Same(current, saved.Swapped);
+        var original = swapped ? saved.Original : current;
+        if (acronym is not null && OwnProperty(source, property, acronym) is { } ownSet)
         {
-            if (RobinProperty(source, property) is not { } robinSet || Same(current, robinSet))
+            if (Same(current, ownSet))
             {
                 return;
             }
-            if (current is not null)
+            if (original is not null)
             {
-                Keep(current);
-                LogNames(current);
+                Keep(original);
+                LogNames(original);
             }
-            if (!SetValue(source, property, robinSet))
+            if (!SetValue(source, property, ownSet))
             {
                 return;
             }
-            s_swapped[key] = (current, robinSet);
-            if (current is not null && property.Contains("Aerial", StringComparison.OrdinalIgnoreCase) && !s_compared.Contains((robinSet.Ptr, current.Ptr)))
+            s_swapped[key] = (original, ownSet);
+            if (original is not null && property.Contains("Aerial", StringComparison.OrdinalIgnoreCase) && !s_compared.Contains((ownSet.Ptr, original.Ptr)))
             {
-                s_toCompare.Enqueue((robinSet, current)); // compared in OnTick, not in the middle of the move
+                s_toCompare.Enqueue((ownSet, original)); // compared in OnTick, not in the middle of the move
             }
-            if (Count($"{what} on"))
+            if (Count($"{what} on {acronym}"))
             {
-                Log($"{Who(attacker)} (Robin): {what} on {NameOf(source)}: its {property} {PathOf(current)} -> {PathOf(robinSet)}");
+                Log($"{WhoAs(attacker, acronym)}: {what} on {NameOf(source)}: its {property} {PathOf(current)} -> {PathOf(ownSet)}");
             }
             AfterMove();
             return;
         }
-        if (s_swapped.TryGetValue(key, out var saved) && Same(current, saved.Robin))
+        if (swapped)
         {
             SetValue(source, property, saved.Original);
             s_swapped.Remove(key);
@@ -461,13 +601,14 @@ public class AO_RobinCombat : Script
         }
     }
 
-    static AnimSet? RobinProperty(GameObject? source, string property)
+    // The character's own set for one of the enemy's (or weapon's) properties, once its sets are ready.
+    static AnimSet? OwnProperty(GameObject? source, string property, string acronym)
     {
-        if (source is null || Prepare(source) is not { HasRobin: true } prepared)
+        if (source is null || Prepare(source, acronym) is not { HasSets: true } prepared)
         {
             return null;
         }
-        return prepared.RobinProperties.TryGetValue(property, out var set) && set.IsValid ? set : null;
+        return prepared.Properties.TryGetValue(property, out var set) && set.IsValid ? set : null;
     }
 
     // "BM_TG_Counter" -> "TG_Counter", "RB_TG_Counter" -> "TG_Counter": the move a set is for.
@@ -482,43 +623,47 @@ public class AO_RobinCombat : Script
         return string.Join("_", parts).ToUpperInvariant();
     }
 
-    // Robin's sets of one entry are in memory. Version 4: never loads here (this runs inside the game's own calls);
-    // a package that is not in yet is queued for OnTick, and `pending` tells the caller to try again later.
-    static bool EnsureLoaded(PairDef robin, string forWhom, out bool pending)
+    // A character's sets of one entry are in memory. Version 4: never loads here (this runs inside the game's own
+    // calls); a package that is not in yet is queued for OnTick, and `pending` tells the caller to try again later.
+    static bool EnsureLoaded(PairDef entry, string acronym, string forWhom, out bool pending)
     {
         pending = false;
-        if (s_packages.TryGetValue(robin.Package, out var ready))
+        if (s_failedThisMap.Contains(entry.Package))
+        {
+            return false;
+        }
+        if (s_packages.TryGetValue(entry.Package, out var ready))
         {
             return ready;
         }
-        var wanted = robin.PlayerSets.Concat(robin.VillainSets).Concat(robin.Properties.Select(p => p.Set)).Distinct().ToList();
-        bool AllThere() => wanted.Count > 0 && wanted.All(name => FindSet(robin.Package, name, false) is not null);
+        var wanted = entry.PlayerSets.Concat(entry.VillainSets).Concat(entry.Properties.Select(p => p.Set)).Distinct().ToList();
+        bool AllThere() => wanted.Count > 0 && wanted.All(name => FindSet(entry.Package, name, false) is not null);
         if (AllThere())
         {
-            Log($"Robin's package {robin.Package}: its {wanted.Count} sets are in memory");
-            s_packages[robin.Package] = true;
+            Log($"{acronym} package {entry.Package}: its {wanted.Count} sets are in memory");
+            s_packages[entry.Package] = true;
             return true;
         }
         NoteMap();
         // Version 5: no load here (it ran inside the game's own loading and crashed); only queued for OnTick
-        if (s_loadedThisMap.Contains(robin.Package))
+        if (s_loadedThisMap.Contains(entry.Package))
         {
-            var missing = wanted.Where(name => FindSet(robin.Package, name) is null).ToList();
+            var missing = wanted.Where(name => FindSet(entry.Package, name) is null).ToList();
             if (missing.Count < wanted.Count)
             {
-                s_packages[robin.Package] = true;
+                s_packages[entry.Package] = true;
                 return true;
             }
-            Log($"Robin's package {robin.Package}: loaded, but none of its {wanted.Count} sets were found; Robin keeps Batman's pairs against {forWhom}");
-            s_packages[robin.Package] = false;
+            Log($"{acronym} package {entry.Package}: loaded, but none of its {wanted.Count} sets were found; {acronym} keeps Batman's pairs against {forWhom} in this map");
+            s_failedThisMap.Add(entry.Package); // version 6a: tried again in the next map (was: never again)
             return false;
         }
         pending = true;
-        if (Count($"pending {robin.Package}", 3))
+        if (Count($"pending {entry.Package}", 3))
         {
-            Log($"Robin's package {robin.Package}: not in memory yet ({forWhom}); queued for the next update, Robin keeps Batman's sets against this one for now");
+            Log($"{acronym} package {entry.Package}: not in memory yet ({forWhom}); queued for the next update, {acronym} keeps Batman's sets against this one for now");
         }
-        QueueLoad(robin.Package, $"needed by {forWhom}");
+        QueueLoad(entry.Package, $"needed by {forWhom}");
         return false;
     }
 
@@ -533,9 +678,18 @@ public class AO_RobinCombat : Script
         s_mapWorld = world;
         s_mapSince = Environment.TickCount64;
         s_loadedThisMap.Clear();
+        s_failedThisMap.Clear();
+        foreach (var key in s_retryKeys)
+        {
+            s_sources.Remove(key); // version 6a: read again in the new map
+        }
+        s_retryKeys.Clear();
         s_queuedPackages.Clear();
         s_loadQueue.Clear();
     }
+
+    static readonly HashSet<string> s_failedThisMap = new(StringComparer.OrdinalIgnoreCase);
+    static readonly HashSet<string> s_retryKeys = new();
 
     static void QueueLoad(string package, string why)
     {
@@ -556,7 +710,7 @@ public class AO_RobinCombat : Script
         LoadNow(package, why);
     }
 
-    // Loads one Robin package file (logged before and after), once per map. Version 5: only from OnTick,
+    // Loads one character's package file (logged before and after), once per map. Version 5: only from OnTick,
     // and never while another of this script's loads is running.
     static bool s_inLoad;
     static void LoadNow(string package, string why)
@@ -573,12 +727,12 @@ public class AO_RobinCombat : Script
         var file = FindPackageFile($"{package}_SF.upk") ?? FindPackageFile($"{package}.upk");
         if (file is null)
         {
-            Log($"Robin's package {package}: no file {package}_SF.upk or {package}.upk under the DLC or CookedPCConsole folders; Robin keeps Batman's pairs");
+            Log($"package {package}: no file {package}_SF.upk or {package}.upk under the DLC or CookedPCConsole folders; that character keeps Batman's pairs");
             s_packages[package] = false;
             s_loadedThisMap.Add(package);
             return;
         }
-        Log($"Robin's package {package} ({why}, {(Environment.TickCount64 - s_mapSince) / 1000.0:0.0} s into the map): loading {file} ...");
+        Log($"package {package} ({why}, {(Environment.TickCount64 - s_mapSince) / 1000.0:0.0} s into the map): loading {file} ...");
         var started = Environment.TickCount64;
         GameObject? loaded;
         s_inLoad = true;
@@ -591,39 +745,90 @@ public class AO_RobinCombat : Script
             s_inLoad = false;
         }
         s_loadedThisMap.Add(package);
-        Log($"Robin's package {package}: loaded in {Environment.TickCount64 - started} ms (package {(loaded is null ? "none" : loaded.Name.ToString())})");
+        var kept = KeepSetsOf(package);
+        Log($"package {package}: loaded in {Environment.TickCount64 - started} ms (package {(loaded is null ? "none" : loaded.Name.ToString())}); {kept} animation sets kept for the session");
     }
 
-    // OnTick, once per map where player 2 is Robin: every Robin enemy-animation package of the mod, queued.
-    static void QueuePreloads()
+    // Version 6a: every animation set of a package this script loaded is kept out of the game's clean-up at once.
+    // Test 14: packages loaded early in the map were gone by the time an enemy needed them ("loaded, but none of
+    // its sets were found": Deathstroke's pipe, knife, shield and rifle moves, Robin's shield moves, the Joker's
+    // knife moves): nothing used them yet, so the game's garbage collection freed them again. Kept sets also stay
+    // for later maps, which then need no loading at all.
+    static int KeepSetsOf(string package)
     {
-        var files = new List<string>();
+        var kept = 0;
         try
         {
-            var exe = Environment.ProcessPath ?? "";
-            var singlePlayer = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(exe) ?? ".", "..", ".."));
-            var dlc = System.IO.Path.Combine(singlePlayer, "DLC");
-            var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, MatchCasing = MatchCasing.CaseInsensitive };
-            if (Directory.Exists(dlc))
+            foreach (var set in Game.FindObjects<AnimSet>())
             {
-                files.AddRange(Directory.EnumerateFiles(dlc, "Anim_Robin_TG*_Com_SF.upk", options).Take(20));
+                if (set is null || !set.IsValid)
+                {
+                    continue;
+                }
+                var outer = OutermostName(set);
+                if (outer.Equals(package, StringComparison.OrdinalIgnoreCase) || outer.Equals(package + "_SF", StringComparison.OrdinalIgnoreCase))
+                {
+                    Keep(set);
+                    kept++;
+                }
             }
         }
         catch (Exception e)
         {
-            Log($"looking for Robin's enemy-animation packages failed: {e.Message}");
-            return;
+            Log($"package {package}: keeping its sets failed: {e.Message}");
         }
-        var names = new List<string>();
-        foreach (var file in files)
+        return kept;
+    }
+
+    // OnTick, once per map where an extra player is another character: every enemy-animation package of that
+    // character on this install (PackageFiles: the Robin mod's under SinglePlayer\DLC, Deathstroke's and the
+    // Joker's in BMGame\CookedPCConsole, Bruce Wayne's in the Initiation DLC), queued. Version 6: every character.
+    static void QueuePreloads(List<string> acronyms)
+    {
+        foreach (var acronym in acronyms)
         {
-            var name = System.IO.Path.GetFileName(file);
-            name = name[..^"_SF.upk".Length];
-            s_files.TryAdd($"{name}_SF.upk", file);
-            names.Add(name);
-            QueueLoad(name, "loaded early in the map");
+            if (!PackageFiles.TryGetValue(acronym, out var pattern))
+            {
+                Log($"{acronym}: no package file names known; its packages are loaded when an enemy's list asks for them");
+                continue;
+            }
+            var files = new List<string>();
+            try
+            {
+                var exe = Environment.ProcessPath ?? "";
+                var singlePlayer = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(exe) ?? ".", "..", ".."));
+                var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, MatchCasing = MatchCasing.CaseInsensitive };
+                var dlc = System.IO.Path.Combine(singlePlayer, "DLC");
+                if (Directory.Exists(dlc))
+                {
+                    files.AddRange(Directory.EnumerateFiles(dlc, pattern, options).Take(20));
+                }
+                var cooked = System.IO.Path.Combine(singlePlayer, "BMGame", "CookedPCConsole");
+                if (Directory.Exists(cooked))
+                {
+                    files.AddRange(Directory.EnumerateFiles(cooked, pattern, new EnumerationOptions { IgnoreInaccessible = true, MatchCasing = MatchCasing.CaseInsensitive }).Take(20));
+                }
+            }
+            catch (Exception e)
+            {
+                Log($"looking for {acronym}'s enemy-animation packages failed: {e.Message}");
+                continue;
+            }
+            var names = new List<string>();
+            foreach (var file in files)
+            {
+                var fileName = System.IO.Path.GetFileName(file);
+                var name = fileName[..^"_SF.upk".Length];
+                if (names.Contains(name, StringComparer.OrdinalIgnoreCase))
+                {
+                    continue; // the DLC copy is used before the base game's
+                }
+                s_files.TryAdd(fileName, file);
+                names.Add(name);
+                QueueLoad(name, "loaded early in the map");
+            }
+            Log($"{acronym}'s enemy-animation packages on this install ({names.Count}): {string.Join(", ", names)}; loaded between frames");
         }
-        Log($"Robin's enemy-animation packages in the Robin mod ({names.Count}): {string.Join(", ", names)}; loaded between frames");
     }
 
     static readonly Dictionary<string, AnimSet?> s_sets = new(StringComparer.OrdinalIgnoreCase);
@@ -671,9 +876,9 @@ public class AO_RobinCombat : Script
     static void LogNames(AnimSet set)
     {
         var path = PathOf(set);
-        if (!s_namesLogged.Add(path))
+        if (s_namesLogged.Count >= 60 || !s_namesLogged.Add(path))
         {
-            return;
+            return; // version 6: at most 60 sets listed (four characters' sets would fill the log)
         }
         try
         {
@@ -725,7 +930,8 @@ public class AO_RobinCombat : Script
         return found;
     }
 
-    // Enemies that registered before Robin was in slot 1: read their lists now (once per map).
+    // Enemies that registered before the extra players' characters were in their slots: read their lists now
+    // (once per map), for every coming character.
     static void ScanWorld()
     {
         var world = Game.GetWorldInfo();
@@ -734,21 +940,25 @@ public class AO_RobinCombat : Script
             return;
         }
         s_scannedWorld = world.Ptr;
+        var coming = ComingAcronyms();
         var n = 0;
         for (var pawn = world.PawnList; pawn is not null && n < 1000; pawn = pawn.NextPawn, n++)
         {
             if (pawn is RPawnVillain enemy)
             {
-                Prepare(enemy);
-                if (enemy.CurrWeapon is { } weapon)
+                foreach (var acronym in coming)
                 {
-                    Prepare(weapon);
+                    Prepare(enemy, acronym);
+                    if (enemy.CurrWeapon is { } weapon)
+                    {
+                        Prepare(weapon, acronym);
+                    }
                 }
             }
         }
     }
 
-    // ---------------------------------------------------------------- 2. Robin's pairs instead of Batman's
+    // ---------------------------------------------------------------- 2. the character's own pairs instead of Batman's
 
     [Redirect(typeof(RPawnPlayerCombat), nameof(RPawnPlayerCombat.AddPairedAnimset))]
     public static void AddPairedAnimsetRedirect(RPawnPlayerCombat self, AnimSet NewAnimSet, AnimSet NewCounterAnimSet, AnimSet NewTakedownAnimSet)
@@ -757,26 +967,28 @@ public class AO_RobinCombat : Script
         AnimSet? villain = null;
         try
         {
-            if (NewAnimSet is not null && IsOurRobin(self))
+            if (NewAnimSet is not null && OwnAcronym(self) is { } acronym)
             {
                 var path = PathOf(NewAnimSet);
-                if (!s_pairs.TryGetValue(path, out var robin) && NewAnimSet.Name.ToString().StartsWith("BM_", StringComparison.OrdinalIgnoreCase))
+                var key = $"{acronym}|{path}";
+                var isBatmans = NewAnimSet.Name.ToString().StartsWith(BaseAcronym + "_", StringComparison.OrdinalIgnoreCase);
+                if (!s_pairs.TryGetValue(key, out var own) && isBatmans)
                 {
                     ScanWorld();
-                    s_pairs.TryGetValue(path, out robin);
+                    s_pairs.TryGetValue(key, out own);
                 }
-                if (robin.Player is not null && robin.Player.IsValid && robin.Villain is not null && robin.Villain.IsValid)
+                if (own.Player is not null && own.Player.IsValid && own.Villain is not null && own.Villain.IsValid)
                 {
-                    player = robin.Player;
-                    villain = robin.Villain;
-                    if (Count("pair"))
+                    player = own.Player;
+                    villain = own.Villain;
+                    if (Count($"pair {acronym}"))
                     {
-                        Log($"{Who(self)} (Robin): given {PathOf(player)} + {PathOf(villain)} instead of {path} + {PathOf(NewCounterAnimSet)}");
+                        Log($"{WhoAs(self, acronym)}: given {PathOf(player)} + {PathOf(villain)} instead of {path} + {PathOf(NewCounterAnimSet)}");
                     }
                 }
-                else if (NewAnimSet.Name.ToString().StartsWith("BM_", StringComparison.OrdinalIgnoreCase) && s_keptLogged.Add(path))
+                else if (isBatmans && s_keptLogged.Add(key))
                 {
-                    Log($"{Who(self)} (Robin) keeps {path} + {PathOf(NewCounterAnimSet)}: no Robin version known");
+                    Log($"{WhoAs(self, acronym)} keeps {path} + {PathOf(NewCounterAnimSet)}: no {acronym} version known");
                 }
             }
         }
@@ -787,7 +999,7 @@ public class AO_RobinCombat : Script
         }
         if (player is not null)
         {
-            // the game's own function, with Robin's pair (its third set defaults to the enemy set)
+            // the game's own function, with the character's pair (its third set defaults to the enemy set)
             self.AddPairedAnimset(player, villain, null);
             return;
         }
@@ -802,11 +1014,11 @@ public class AO_RobinCombat : Script
         var result = self.GetBatmanAnimSet();
         try
         {
-            if (IsOurRobin(self.Batman) && !self.IsUsingShockGlove && self.Target is { } enemy && Same(result, enemy.PlayerFloorTakedownAnimset)
-                && RobinProperty(enemy, "PlayerFloorTakedownAnimset") is { } robin)
+            if (OwnAcronym(self.Batman) is { } acronym && !self.IsUsingShockGlove && self.Target is { } enemy && Same(result, enemy.PlayerFloorTakedownAnimset)
+                && OwnProperty(enemy, "PlayerFloorTakedownAnimset", acronym) is { } own)
             {
-                Moved(self, "ground takedown, player set", result, robin);
-                return robin;
+                Moved(self, acronym, "ground takedown, player set", result, own);
+                return own;
             }
         }
         catch (Exception e)
@@ -822,11 +1034,11 @@ public class AO_RobinCombat : Script
         var result = self.GetTargetAnimSet();
         try
         {
-            if (IsOurRobin(self.Batman) && !self.IsUsingShockGlove && self.Target is { } enemy && Same(result, enemy.VillainFloorTakedownAnimset)
-                && RobinProperty(enemy, "VillainFloorTakedownAnimset") is { } robin)
+            if (OwnAcronym(self.Batman) is { } acronym && !self.IsUsingShockGlove && self.Target is { } enemy && Same(result, enemy.VillainFloorTakedownAnimset)
+                && OwnProperty(enemy, "VillainFloorTakedownAnimset", acronym) is { } own)
             {
-                Moved(self, "ground takedown, enemy set", result, robin);
-                return robin;
+                Moved(self, acronym, "ground takedown, enemy set", result, own);
+                return own;
             }
         }
         catch (Exception e)
@@ -841,11 +1053,11 @@ public class AO_RobinCombat : Script
     [Redirect(typeof(RCombatMove_BatmanAerial), nameof(RCombatMove_BatmanAerial.SetAnimsetsForTarget))]
     public static void AerialSetAnimsetsForTargetRedirect(RCombatMove_BatmanAerial self)
     {
-        var robin = false;
+        string? acronym = null;
         try
         {
             // the enemies' own aerial sets follow the attacker before the game reads them
-            robin = IsOurRobin(self.Batman);
+            acronym = OwnAcronym(self.Batman);
             var enemies = new List<RPawnVillain>();
             if (self.GetTarget() is { } current)
             {
@@ -861,12 +1073,12 @@ public class AO_RobinCombat : Script
             }
             foreach (var enemy in enemies)
             {
-                Follow(enemy, "PlayerAerialAttackAnimset", robin, self.Batman, "aerial attack");
-                Follow(enemy, "VillainAerialAttackAnimset", robin, self.Batman, "aerial attack");
+                Follow(enemy, "PlayerAerialAttackAnimset", acronym, self.Batman, "aerial attack");
+                Follow(enemy, "VillainAerialAttackAnimset", acronym, self.Batman, "aerial attack");
                 if (enemy.CurrWeapon is { } weapon)
                 {
-                    Follow(weapon, "PlayerAerialAttackAnimset", robin, self.Batman, "aerial attack (weapon)");
-                    Follow(weapon, "VillainAerialAttackAnimset", robin, self.Batman, "aerial attack (weapon)");
+                    Follow(weapon, "PlayerAerialAttackAnimset", acronym, self.Batman, "aerial attack (weapon)");
+                    Follow(weapon, "VillainAerialAttackAnimset", acronym, self.Batman, "aerial attack (weapon)");
                 }
             }
         }
@@ -877,7 +1089,7 @@ public class AO_RobinCombat : Script
         self.SetAnimsetsForTarget();
         try
         {
-            if (!robin)
+            if (acronym is null)
             {
                 return;
             }
@@ -892,20 +1104,20 @@ public class AO_RobinCombat : Script
                 var weapon = enemy.CurrWeapon;
                 var before = $"{PathOf(info.BatmanAttackAnimset)} / {PathOf(info.TargetAttackAnimset)}";
                 var changed = false;
-                var attack = Aerial(info.BatmanAttackAnimset, enemy, weapon, "PlayerAerialAttackAnimset");
+                var attack = Aerial(info.BatmanAttackAnimset, enemy, weapon, "PlayerAerialAttackAnimset", acronym);
                 if (attack is not null) { info.BatmanAttackAnimset = attack; changed = true; }
-                var stagger = Aerial(info.BatmanStaggerAnimset, enemy, weapon, "PlayerAerialAttackAnimset");
+                var stagger = Aerial(info.BatmanStaggerAnimset, enemy, weapon, "PlayerAerialAttackAnimset", acronym);
                 if (stagger is not null) { info.BatmanStaggerAnimset = stagger; changed = true; }
-                var enemyAttack = Aerial(info.TargetAttackAnimset, enemy, weapon, "VillainAerialAttackAnimset");
+                var enemyAttack = Aerial(info.TargetAttackAnimset, enemy, weapon, "VillainAerialAttackAnimset", acronym);
                 if (enemyAttack is not null) { info.TargetAttackAnimset = enemyAttack; changed = true; }
-                var enemyStagger = Aerial(info.TargetStaggerAnimset, enemy, weapon, "VillainAerialAttackAnimset");
+                var enemyStagger = Aerial(info.TargetStaggerAnimset, enemy, weapon, "VillainAerialAttackAnimset", acronym);
                 if (enemyStagger is not null) { info.TargetStaggerAnimset = enemyStagger; changed = true; }
                 if (changed)
                 {
                     targets[i] = info;
-                    if (Count("aerial"))
+                    if (Count($"aerial {acronym}"))
                     {
-                        Log($"{Who(self.Batman)} (Robin): aerial attack on {NameOf(enemy)} ({ClassName(enemy)}): {before} -> {PathOf(info.BatmanAttackAnimset)} / {PathOf(info.TargetAttackAnimset)}");
+                        Log($"{WhoAs(self.Batman, acronym)}: aerial attack on {NameOf(enemy)} ({ClassName(enemy)}): {before} -> {PathOf(info.BatmanAttackAnimset)} / {PathOf(info.TargetAttackAnimset)}");
                     }
                     AfterMove();
                 }
@@ -917,18 +1129,18 @@ public class AO_RobinCombat : Script
         }
     }
 
-    // Robin's set for one aerial field, if the game put the weapon's or the enemy's own (Batman's) set there.
-    static AnimSet? Aerial(AnimSet? current, RPawnVillain enemy, RBMWeapon? weapon, string property)
+    // The character's set for one aerial field, if the game put the weapon's or the enemy's own (Batman's) set there.
+    static AnimSet? Aerial(AnimSet? current, RPawnVillain enemy, RBMWeapon? weapon, string property, string acronym)
     {
         if (current is null)
         {
             return null;
         }
-        if (weapon is not null && Same(current, OriginalValue(weapon, property)) && RobinProperty(weapon, property) is { } fromWeapon)
+        if (weapon is not null && Same(current, OriginalValue(weapon, property)) && OwnProperty(weapon, property, acronym) is { } fromWeapon)
         {
             return Same(current, fromWeapon) ? null : fromWeapon;
         }
-        if (Same(current, OriginalValue(enemy, property)) && RobinProperty(enemy, property) is { } fromEnemy)
+        if (Same(current, OriginalValue(enemy, property)) && OwnProperty(enemy, property, acronym) is { } fromEnemy)
         {
             return Same(current, fromEnemy) ? null : fromEnemy;
         }
@@ -945,7 +1157,7 @@ public class AO_RobinCombat : Script
         {
             if (self.Target is { } enemy)
             {
-                Follow(enemy, "BeatdownHitReactionAnimset", IsOurRobin(self.Batman), self.Batman, "beatdown");
+                Follow(enemy, "BeatdownHitReactionAnimset", OwnAcronym(self.Batman), self.Batman, "beatdown");
             }
         }
         catch (Exception e)
@@ -1126,7 +1338,7 @@ public class AO_RobinCombat : Script
         return $"{PathOf(anim)} ({anim.SequenceLength:0.00} s, {anim.NumFrames} frames, {anim.CompressedByteStream.Count} bytes)";
     }
 
-    // Robin's aerial set against Batman's: same-named animations, their length, frames and data (first 512 bytes).
+    // A character's aerial set against Batman's: same-named animations, their length, frames and data (first 512 bytes).
     static void CompareSets(AnimSet robin, AnimSet batman)
     {
         if (!s_compared.Add((robin.Ptr, batman.Ptr)))
@@ -1164,7 +1376,7 @@ public class AO_RobinCombat : Script
                 {
                     sameStart++;
                 }
-                parts.Add($"{name} Robin {Size(mine)} / Batman {Size(other)}, first 512 bytes {start}{(mine.Ptr == other.Ptr ? " (the very same object)" : "")}");
+                parts.Add($"{name} theirs {Size(mine)} / Batman {Size(other)}, first 512 bytes {start}{(mine.Ptr == other.Ptr ? " (the very same object)" : "")}");
             }
             Log($"compare {PathOf(robin)} with {PathOf(batman)}: {sameStart} of {robinSequences.Count} start with the same data; {string.Join("; ", parts)}");
         }
@@ -1221,11 +1433,11 @@ public class AO_RobinCombat : Script
         }
     }
 
-    static void Moved(RCombatMove_BatmanAttack move, string what, AnimSet? before, AnimSet after)
+    static void Moved(RCombatMove_BatmanAttack move, string acronym, string what, AnimSet? before, AnimSet after)
     {
-        if (Count(what))
+        if (Count($"{what} {acronym}"))
         {
-            Log($"{Who(move.Batman)} (Robin): {what} {PathOf(before)} -> {PathOf(after)} (enemy {NameOf(move.Target)} {ClassName(move.Target)})");
+            Log($"{WhoAs(move.Batman, acronym)}: {what} {PathOf(before)} -> {PathOf(after)} (enemy {NameOf(move.Target)} {ClassName(move.Target)})");
         }
         AfterMove();
     }
@@ -1260,15 +1472,22 @@ public class AO_RobinCombat : Script
                 s_world = world;
                 s_swapped.Clear();
                 s_lastQueued.Clear();
+                s_acronyms.Clear();
                 s_reportAt = now + 20000;
             }
             NoteMap();
-            if (s_preloadWorld != world && RobinComing())
+            if (s_preloadWorld != world && ComingAcronyms() is { Count: > 0 } coming)
             {
                 s_preloadWorld = world;
-                QueuePreloads();
+                QueuePreloads(coming);
             }
             LoadNextQueued();
+            if (s_catchUp.Count > 0)
+            {
+                var acronyms = s_catchUp.ToList();
+                s_catchUp.Clear();
+                CatchUp(acronyms);
+            }
             while (s_toCompare.Count > 0)
             {
                 var (robin, batman) = s_toCompare.Dequeue();
@@ -1289,11 +1508,90 @@ public class AO_RobinCombat : Script
         }
     }
 
+    static readonly HashSet<string> s_catchUp = new(StringComparer.OrdinalIgnoreCase);
+
+    // Version 6a: the enemies that were set up before a character's sets were in memory (at the start of the first
+    // map, while his packages were still loading) handed him Batman's sets, and those stayed in his lists beside
+    // his own, so some counters and takedowns were Batman's. When a character's pairs become ready, each player
+    // with that character gets, for every Batman set he holds that has a version of his own, the game's own
+    // RemovePairedAnimset for Batman's set (what the game does when an enemy leaves) and then the game's own
+    // AddPairedAnimset with his pair, as often as Batman's was there. Runs in this script's update, between
+    // frames. Logged, with the counts before and after.
+    static void CatchUp(List<string> acronyms)
+    {
+        var players = Game.GetEngine().GamePlayers;
+        for (var i = 0; i < players.Count && i < 4; i++)
+        {
+            if (players[i]?.Actor?.Pawn is not RPawnPlayerCombat pawn || OwnAcronym(pawn) is not { } acronym
+                || !acronyms.Contains(acronym, StringComparer.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            foreach (var (key, own) in s_pairs.ToList())
+            {
+                if (!key.StartsWith(acronym + "|", StringComparison.OrdinalIgnoreCase) || own.Player is null || own.Villain is null || !own.Player.IsValid || !own.Villain.IsValid)
+                {
+                    continue;
+                }
+                var batmanPath = key[(acronym.Length + 1)..];
+                try
+                {
+                    var (before, batmanSet) = CountSet(pawn, batmanPath);
+                    if (before == 0 || batmanSet is null)
+                    {
+                        continue;
+                    }
+                    var left = before;
+                    for (var k = 0; k < before + 2 && left > 0; k++)
+                    {
+                        pawn.RemovePairedAnimset(batmanSet);
+                        var (now, _) = CountSet(pawn, batmanPath);
+                        if (now >= left)
+                        {
+                            break; // the game removed nothing: stop
+                        }
+                        left = now;
+                    }
+                    var removed = before - left;
+                    for (var k = 0; k < removed; k++)
+                    {
+                        pawn.AddPairedAnimset(own.Player, own.Villain, null);
+                    }
+                    if (Count($"catch-up {acronym}", 40))
+                    {
+                        Log($"P{i + 1} ({acronym}): catch-up: {NameOf(batmanSet)} held {before} times, {removed} removed; {NameOf(own.Player)} + {NameOf(own.Villain)} added {removed} times; {own.Player.Name} now held {CountSet(pawn, PathOf(own.Player)).Count} times");
+                    }
+                }
+                catch (Exception e)
+                {
+                    Log($"P{i + 1} ({acronym}): catch-up for {batmanPath} failed: {e.Message}");
+                }
+            }
+        }
+    }
+
+    // How often a set (by path) is in the player's PairedAnimsets, and the set itself
+    static (int Count, AnimSet? Set) CountSet(RPawnPlayerCombat pawn, string path)
+    {
+        var list = pawn.PairedAnimsets;
+        var count = 0;
+        AnimSet? found = null;
+        for (var s = 0; s < list.Count && s < 400; s++)
+        {
+            if (list[s] is { } set && PathOf(set) == path)
+            {
+                count++;
+                found = set;
+            }
+        }
+        return (count, found);
+    }
+
     // Both players' paired lists, counted by set (all entry sizes are multiples of 4: the framework's step is right).
     static void ReportPlayers()
     {
         var players = Game.GetEngine().GamePlayers;
-        for (var i = 0; i < players.Count && i < 2; i++)
+        for (var i = 0; i < players.Count && i < 4; i++)
         {
             if (players[i]?.Actor?.Pawn is not RPawnPlayerCombat pawn)
             {

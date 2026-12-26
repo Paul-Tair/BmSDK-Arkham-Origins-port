@@ -3,7 +3,33 @@ using BmSDK;
 using BmSDK.BmGame;
 using BmSDK.Engine;
 
-// Arkham Origins split-screen project - player 2's character, chosen in mod.toml (version 4.1).
+// Arkham Origins split-screen project - the characters of players 2, 3 and 4, chosen in mod.toml (version 5).
+//
+// Version 5 (2.0): players 3 and 4 as well. The players line of mod.toml now lists player 2, player 3 and
+// player 4 in that order:
+//     players = [
+//         ["Playable_Robin", "Alt"],
+//         ["Playable_Batman", "Std"],
+//         ["Playable_Batman", "Noel"],
+//     ]
+// A player with no entry is Batman in his Std suit (so an old file with one entry works as before). Each
+// player gets his own character slot in the game's list (player 2 slot 1, player 3 slot 2, player 4 slot
+// 3), loaded and checked exactly as version 4 does for player 2: the same character and suit as player 1
+// means the game's own slot 0; a player of player 1's class in another suit gets his suit from the mesh
+// check; if a character can't be loaded or spawned, that player keeps the game's character for that map.
+// The file can now also be written from the game (Options > Split-screen, AO_CharacterMenu.cs): this
+// script's ReadPlayers / WritePlayers / InstalledCharacters are used by it.
+//
+// Version 5a (test 11: player 4 as Batman in the Earth-2 suit stood in an A-pose; the game crashed when the
+// story was left). Version 4/5 put a suit on a player of player 1's class (Batman in another suit) right after
+// the character was spawned (ApplyMeshData "not in play" on a finished character), which left his animation
+// without its mesh set-up. Now the chosen suit is put on at the moment the game itself puts suits on: when
+// the new character sets up its meshes (RPawnPlayer.SetupPlayerMesh, run from PreBeginPlay while it is
+// spawned, and again by the game in play). The game's own SetupPlayerMesh takes the first slot with the
+// character's class (GetPlayerConfig), which for a second Batman (or a second Robin) is someone else's
+// suit; in that case this script makes the same ApplyMeshData call with the player's own suit instead
+// of the game's call. A player whose class is first found in his own slot (player 2's Robin) is left to the
+// game, as before. The 0.5 s watch stays as a safety net (in play only, logged).
 //
 // Version 4.1 (first release): only the default changed. With no settings file, or no players line in
 // it, player 2 is now Batman in his Std suit (DefaultCharacter / DefaultSuit below); the released
@@ -94,35 +120,45 @@ using BmSDK.Engine;
 [Script]
 public class AO_Robin : Script
 {
-    // Version 4: player 2's character data (class, HUD, gadgets) and suit, from mod.toml (defaults below)
-    const string DefaultCharacter = "Playable_Batman";
-    const string DefaultSuit = "Playable_Batman_Std";
-    static string s_characterPackage = DefaultCharacter;
-    static string s_suitPackage = DefaultSuit;
+    // Version 4/5: each extra player's character data (class, HUD, gadgets) and suit, from mod.toml
+    public const string DefaultCharacter = "Playable_Batman";
+    public const string DefaultSuit = "Playable_Batman_Std";
+    public const int ExtraPlayers = 3; // players 2, 3 and 4
     static string s_configPath = "";
     static string? s_configText;      // the file as last read (null: not read yet; "" with no file)
-    const int RobinSlot = 1;
     const int LoggedMeshFixes = 8;
     const long MeshFixIntervalMs = 2000;
-    static long s_lastMeshFix;
-    const int LogLimit = 300;
+    const int LogLimit = 400;
+
+    // Version 5: one of these for each of players 2, 3 and 4
+    sealed class Choice
+    {
+        public int Index;                 // in the game's player list: 1 = player 2 ... 3 = player 4; also his character slot
+        public string CharacterPackage = DefaultCharacter;
+        public string SuitPackage = DefaultSuit;
+        public RAddContentPlayerCharacter? Data;
+        public RAddContentPlayerCharacterMesh? Mesh;
+        public string Suit = "";
+        public bool FailedThisMap;        // loading failed in this map: do not try again until the next map
+        public bool Answered;             // logged "player N -> slot N" in this map
+        public bool SameAsPlayer1;        // the chosen character and suit are player 1's (slot 0 used)
+        public bool SlotChangeLogged;
+        public IntPtr Pawn;
+        public long ReportAt;
+        public long SecondReportAt;
+        public int MeshFixes;
+        public long LastMeshFix;
+        public int Number => Index + 1;
+    }
+
+    static readonly Choice[] s_choices = { new() { Index = 1 }, new() { Index = 2 }, new() { Index = 3 } };
 
     static int s_logs;
+    static Choice? s_spawningFor;   // version 5a: the extra player whose character is being spawned
     static long s_nextPoll;
-    static IntPtr s_world;          // the map the slot was prepared for
-    static bool s_failedThisMap;    // loading failed in this map: do not try again until the next map
-    static bool s_forceGameAnswer;  // spawn retry without Robin
-    static bool s_answeredRobin;    // logged "player 2 -> slot 1" in this map
-    static bool s_sameAsPlayer1;    // version 4: the chosen character and suit are player 1's (slot 0 used)
-    static RAddContentPlayerCharacter? s_data;
-    static RAddContentPlayerCharacterMesh? s_mesh;
-    static string s_suit = "";
-    static IntPtr s_p2Pawn;
-    static long s_reportAt;
-    static long s_secondReportAt;
-    static int s_meshFixes;
+    static IntPtr s_world;          // the map the slots were prepared for
+    static bool s_forceGameAnswer;  // spawn retry without the chosen character
     static int s_setupCalls;
-    static bool s_slotChangeLogged;
 
     public override void Main()
     {
@@ -140,12 +176,14 @@ public class AO_Robin : Script
         {
             Debug.Log($"AO_Robin: the settings file's folder could not be worked out: {e.Message}");
         }
-        Debug.Log($"AO_Robin v4.1: loaded (player 2's character and suit from {s_configPath}, read at start and at each map load; the characters' packages are loaded from your install)");
+        Debug.Log($"AO_Robin v5a: loaded (the characters and suits of players 2, 3 and 4 from {s_configPath}, read at start and at each map load; the characters' packages are loaded from your install)");
         ReadConfig("at start");
         ListCharacters();
     }
 
-    // ---------------------------------------------------------------- the settings file (version 4)
+    // ---------------------------------------------------------------- the settings file (versions 4 and 5)
+
+    public static string ConfigPath => s_configPath;
 
     // Reads mod.toml; a change of character or suit takes effect from the next prepared map
     static void ReadConfig(string when)
@@ -157,7 +195,7 @@ public class AO_Robin : Script
         }
         catch (Exception e)
         {
-            Log($"settings file {s_configPath} could not be read ({e.Message}); player 2 keeps {s_characterPackage}, suit {s_suitPackage}");
+            Log($"settings file {s_configPath} could not be read ({e.Message}); the players keep their characters");
             return;
         }
         if (text == s_configText)
@@ -165,82 +203,263 @@ public class AO_Robin : Script
             return; // unchanged
         }
         s_configText = text;
-        string character = DefaultCharacter, suit = DefaultSuit, source;
-        if (text.Length == 0)
+        var players = ParsePlayers(text);
+        string source = text.Length == 0
+            ? $"no settings file ({s_configPath}), so the default"
+            : players.Count == 0 ? "mod.toml has no players = [ [\"character\", \"suit\"], ... ] line, so the default" : "mod.toml";
+        var lines = new List<string>();
+        for (var k = 0; k < s_choices.Length; k++)
         {
-            source = $"no settings file ({s_configPath}), so the default";
+            var choice = s_choices[k];
+            var (character, suit) = k < players.Count ? players[k] : (DefaultCharacter, DefaultSuit);
+            var characterPackage = NormaliseCharacter(character);
+            var suitPackage = NormaliseSuit(characterPackage, suit);
+            if (!string.Equals(characterPackage, choice.CharacterPackage, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(suitPackage, choice.SuitPackage, StringComparison.OrdinalIgnoreCase))
+            {
+                choice.Data = null;
+                choice.Mesh = null;
+                choice.FailedThisMap = false;
+            }
+            choice.CharacterPackage = characterPackage;
+            choice.SuitPackage = suitPackage;
+            lines.Add($"player {choice.Number} {characterPackage}, suit {suitPackage}{(k < players.Count ? "" : " (no entry: default)")}");
         }
-        else if (ParsePlayers(text, out var c, out var su))
-        {
-            character = c;
-            suit = su;
-            source = "mod.toml";
-        }
-        else
-        {
-            source = "mod.toml has no players = [ [\"character\", \"suit\"] ] line, so the default";
-        }
-        var characterPackage = NormaliseCharacter(character);
-        var suitPackage = NormaliseSuit(characterPackage, suit);
-        if (!string.Equals(characterPackage, s_characterPackage, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(suitPackage, s_suitPackage, StringComparison.OrdinalIgnoreCase))
-        {
-            s_data = null;
-            s_mesh = null;
-            s_failedThisMap = false;
-        }
-        s_characterPackage = characterPackage;
-        s_suitPackage = suitPackage;
-        Log($"player 2's character ({when}): {characterPackage}, suit {suitPackage} ({source})");
+        Log($"characters ({when}, {source}): {string.Join("; ", lines)}");
     }
 
-    // The first two quoted texts after "players =", outside # comments
-    static bool ParsePlayers(string text, out string character, out string suit)
+    // Version 5: every ["character", "suit"] pair of the players = [ ... ] list, outside # comments, in order
+    // (players 2, 3, 4). An old single pair (players = ["character", "suit"]) counts as player 2's.
+    public static List<(string Character, string Suit)> ParsePlayers(string text)
     {
-        character = "";
-        suit = "";
-        var clean = new StringBuilder();
-        foreach (var rawLine in text.Split('\n'))
-        {
-            var inQuote = '\0';
-            var cut = rawLine.Length;
-            for (var i = 0; i < rawLine.Length; i++)
-            {
-                var ch = rawLine[i];
-                if (inQuote != '\0')
-                {
-                    if (ch == inQuote)
-                    {
-                        inQuote = '\0';
-                    }
-                }
-                else if (ch == '"' || ch == '\'')
-                {
-                    inQuote = ch;
-                }
-                else if (ch == '#')
-                {
-                    cut = i;
-                    break;
-                }
-            }
-            clean.Append(rawLine, 0, cut).Append('\n');
-        }
-        var all = clean.ToString();
+        var result = new List<(string, string)>();
+        var all = StripComments(text);
         var at = System.Text.RegularExpressions.Regex.Match(all, @"(^|\n)\s*players\s*=", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         if (!at.Success)
         {
-            return false;
+            return result;
         }
-        var values = System.Text.RegularExpressions.Regex.Matches(all[(at.Index + at.Length)..], "\"([^\"\n]*)\"|'([^'\n]*)'");
-        if (values.Count == 0)
+        var rest = all[(at.Index + at.Length)..];
+        var end = ListEnd(rest);
+        var list = end > 0 ? rest[..end] : rest;
+        const string Quoted = "\"([^\"\\n]*)\"|'([^'\\n]*)'";
+        static string Value(System.Text.RegularExpressions.Match m) => m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
+        var pairs = System.Text.RegularExpressions.Regex.Matches(list, @"\[\s*(?:" + Quoted + @")\s*(?:,\s*(?:" + Quoted + @"))?\s*,?\s*\]");
+        foreach (System.Text.RegularExpressions.Match pair in pairs)
         {
+            var values = System.Text.RegularExpressions.Regex.Matches(pair.Value, Quoted);
+            if (values.Count == 0)
+            {
+                continue;
+            }
+            var character = Value(values[0]).Trim();
+            if (character.Length > 0)
+            {
+                result.Add((character, values.Count > 1 ? Value(values[1]).Trim() : ""));
+            }
+        }
+        if (result.Count == 0)
+        {
+            var values = System.Text.RegularExpressions.Regex.Matches(list, Quoted);
+            if (values.Count > 0 && Value(values[0]).Trim().Length > 0)
+            {
+                result.Add((Value(values[0]).Trim(), values.Count > 1 ? Value(values[1]).Trim() : ""));
+            }
+        }
+        return result;
+    }
+
+    public static List<(string Character, string Suit)> ReadPlayers()
+    {
+        try
+        {
+            return s_configPath.Length > 0 && File.Exists(s_configPath) ? ParsePlayers(File.ReadAllText(s_configPath)) : new();
+        }
+        catch (Exception)
+        {
+            return new();
+        }
+    }
+
+    // Text with # comments (outside quotes) removed; line breaks kept, so positions of lines stay
+    static string StripComments(string text)
+    {
+        var clean = new StringBuilder();
+        foreach (var rawLine in text.Split('\n'))
+        {
+            clean.Append(rawLine, 0, CommentStart(rawLine)).Append('\n');
+        }
+        return clean.ToString();
+    }
+
+    static int CommentStart(string line)
+    {
+        var inQuote = '\0';
+        for (var i = 0; i < line.Length; i++)
+        {
+            var ch = line[i];
+            if (inQuote != '\0')
+            {
+                if (ch == inQuote)
+                {
+                    inQuote = '\0';
+                }
+            }
+            else if (ch == '"' || ch == '\'')
+            {
+                inQuote = ch;
+            }
+            else if (ch == '#')
+            {
+                return i;
+            }
+        }
+        return line.Length;
+    }
+
+    // In text that starts right after "players =": the index just after the list's closing bracket, or -1
+    static int ListEnd(string text)
+    {
+        var depth = 0;
+        var inQuote = '\0';
+        var inComment = false;
+        for (var i = 0; i < text.Length; i++)
+        {
+            var ch = text[i];
+            if (inComment)
+            {
+                inComment = ch != '\n';
+                continue;
+            }
+            if (inQuote != '\0')
+            {
+                if (ch == inQuote)
+                {
+                    inQuote = '\0';
+                }
+                continue;
+            }
+            switch (ch)
+            {
+                case '"' or '\'':
+                    inQuote = ch;
+                    break;
+                case '#':
+                    inComment = true;
+                    break;
+                case '[':
+                    depth++;
+                    break;
+                case ']':
+                    depth--;
+                    if (depth == 0)
+                    {
+                        return i + 1;
+                    }
+                    break;
+                case '\n' when depth == 0:
+                    return -1; // no list on the players line
+            }
+        }
+        return -1;
+    }
+
+    // Version 5: writes the players list (players 2, 3, 4) into mod.toml, keeping everything else in the file.
+    // The old file is kept once as mod.toml.bak. False (with the reason) if it could not be written.
+    public static bool WritePlayers(IReadOnlyList<(string Character, string Suit)> players, out string error)
+    {
+        error = "";
+        try
+        {
+            if (s_configPath.Length == 0)
+            {
+                error = "the settings file's folder is not known";
+                return false;
+            }
+            var text = File.Exists(s_configPath) ? File.ReadAllText(s_configPath) : "";
+            var newline = text.Contains("\r\n") ? "\r\n" : "\n";
+            var block = new StringBuilder("players = [").Append(newline);
+            foreach (var (character, suit) in players)
+            {
+                block.Append($"    [\"{character.Replace("\"", "")}\", \"{suit.Replace("\"", "")}\"],").Append(newline);
+            }
+            block.Append(']');
+
+            string updated;
+            var normalised = text.Replace("\r\n", "\n");
+            var newBlock = block.ToString().Replace("\r\n", "\n");
+            // The line that starts the players list (its text before any # comment says "players =")
+            var lineStart = 0;
+            var found = -1;
+            var afterEquals = -1;
+            while (lineStart <= normalised.Length)
+            {
+                var lineEnd = normalised.IndexOf('\n', lineStart);
+                if (lineEnd < 0)
+                {
+                    lineEnd = normalised.Length;
+                }
+                var line = normalised[lineStart..lineEnd];
+                var code = line[..CommentStart(line)];
+                var m = System.Text.RegularExpressions.Regex.Match(code, @"^[ \t]*players[ \t]*=", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (m.Success)
+                {
+                    found = lineStart;
+                    afterEquals = lineStart + m.Length;
+                    break;
+                }
+                lineStart = lineEnd + 1;
+            }
+            if (found >= 0)
+            {
+                var end = ListEnd(normalised[afterEquals..]);
+                if (end < 0)
+                {
+                    error = "the players line in mod.toml has no complete [ ... ] list";
+                    return false;
+                }
+                updated = normalised[..found] + newBlock + normalised[(afterEquals + end)..];
+            }
+            else
+            {
+                var section = System.Text.RegularExpressions.Regex.Match(normalised, @"(^|\n)\[options\][ \t]*(\n|$)");
+                if (section.Success)
+                {
+                    var insertAt = section.Index + section.Length;
+                    updated = normalised[..insertAt] + newBlock + "\n" + normalised[insertAt..];
+                }
+                else
+                {
+                    updated = normalised.TrimEnd('\n') + "\n\n[options]\n" + newBlock + "\n";
+                }
+            }
+            if (newline == "\r\n")
+            {
+                updated = updated.Replace("\n", "\r\n");
+            }
+            // Check: the new file must give back exactly these players
+            var check = ParsePlayers(updated);
+            if (check.Count != players.Count || check.Where((p, i) => p.Character != players[i].Character || p.Suit != players[i].Suit).Any())
+            {
+                error = "the new file did not read back the same (nothing written)";
+                return false;
+            }
+            var backup = s_configPath + ".bak";
+            if (File.Exists(s_configPath) && !File.Exists(backup))
+            {
+                File.Copy(s_configPath, backup);
+            }
+            var temporary = s_configPath + ".new";
+            File.WriteAllText(temporary, updated);
+            File.Move(temporary, s_configPath, true);
+            Log($"settings file written ({s_configPath}): {string.Join("; ", players.Select((p, i) => $"player {i + 2} {p.Character}, suit {p.Suit}"))}");
+            return true;
+        }
+        catch (Exception e)
+        {
+            error = e.Message;
             return false;
         }
-        string Value(int k) => values[k].Groups[1].Success ? values[k].Groups[1].Value : values[k].Groups[2].Value;
-        character = Value(0).Trim();
-        suit = values.Count > 1 ? Value(1).Trim() : "";
-        return character.Length > 0;
     }
 
     static string StripFileEnding(string name)
@@ -255,13 +474,13 @@ public class AO_Robin : Script
         return name;
     }
 
-    static string NormaliseCharacter(string character)
+    public static string NormaliseCharacter(string character)
     {
         var name = StripFileEnding(character.Trim());
         return name.StartsWith("Playable_", StringComparison.OrdinalIgnoreCase) ? name : $"Playable_{name}";
     }
 
-    static string NormaliseSuit(string characterPackage, string suit)
+    public static string NormaliseSuit(string characterPackage, string suit)
     {
         var name = StripFileEnding(suit.Trim());
         if (name.Length == 0)
@@ -275,9 +494,17 @@ public class AO_Robin : Script
         return $"{characterPackage}_{name}";
     }
 
-    // Logs the characters and suits found on this install (Playable_*_SF.upk files)
-    static void ListCharacters()
+    // Version 5: the characters and their suits on this install (Playable_*_SF.upk files), e.g.
+    // ("Playable_Robin", ["Alt", "OneYearLatr", "Std", "TimDrake90"]); read once
+    static List<(string Character, List<string> Suits)>? s_installed;
+
+    public static List<(string Character, List<string> Suits)> InstalledCharacters()
     {
+        if (s_installed is not null)
+        {
+            return s_installed;
+        }
+        var result = new List<(string, List<string>)>();
         try
         {
             var exe = Environment.ProcessPath ?? "";
@@ -298,7 +525,6 @@ public class AO_Robin : Script
                     }
                 }
             }
-            var lines = new List<string>();
             foreach (var character in names)
             {
                 var suits = names.Where(n => n.Length > character.Length + 1 && n.StartsWith(character + "_", StringComparison.OrdinalIgnoreCase)
@@ -306,15 +532,23 @@ public class AO_Robin : Script
                     .Select(n => n[(character.Length + 1)..]).ToList();
                 if (suits.Count > 0)
                 {
-                    lines.Add($"{character} (suits: {string.Join(", ", suits)})");
+                    result.Add((character, suits));
                 }
             }
-            Log($"characters on this install ({lines.Count}): {string.Join("; ", lines)}");
         }
         catch (Exception e)
         {
             Log($"listing the characters failed: {e.Message}");
         }
+        s_installed = result;
+        return result;
+    }
+
+    // Logs the characters and suits found on this install
+    static void ListCharacters()
+    {
+        var characters = InstalledCharacters();
+        Log($"characters on this install ({characters.Count}): {string.Join("; ", characters.Select(c => $"{c.Character} (suits: {string.Join(", ", c.Suits)})"))}");
     }
 
     static void Log(string text)
@@ -327,7 +561,21 @@ public class AO_Robin : Script
         Debug.Log($"AO_Robin: {text}");
     }
 
-    // ---------------------------------------------------------------- which slot player 2 uses
+    // ---------------------------------------------------------------- which slot each extra player uses
+
+    // Version 5: the slot of the game's character list for player index 1, 2 or 3 (slots 1, 2, 3)
+    static ref RGameRI.FLoadedPlayerCharacter SlotRef(RGameRI gri, int index)
+    {
+        switch (index)
+        {
+            case 1:
+                return ref gri.PlayerCharacters_1;
+            case 2:
+                return ref gri.PlayerCharacters_2;
+            default:
+                return ref gri.PlayerCharacters_3;
+        }
+    }
 
     [Redirect(typeof(RGameInfo), nameof(RGameInfo.GetPlayerCharacterIndex))]
     public static int GetPlayerCharacterIndexRedirect(RGameInfo self, Controller C)
@@ -335,105 +583,107 @@ public class AO_Robin : Script
         var index = self.GetPlayerCharacterIndex(C);
         try
         {
-            if (s_forceGameAnswer || C is null || !IsPlayer2(C) || self.IsFrontend())
+            if (s_forceGameAnswer || C is null || ChoiceFor(C) is not { } choice || self.IsFrontend())
             {
                 return index;
             }
-            if (!PrepareRobinSlot())
+            if (!PrepareSlot(choice))
             {
                 return index;
             }
-            if (!s_answeredRobin)
+            if (!choice.Answered)
             {
-                s_answeredRobin = true;
-                Log($"player 2's character slot: {RobinSlot} ({s_characterPackage}, suit {s_suit}) instead of the game's {index}");
+                choice.Answered = true;
+                Log($"player {choice.Number}'s character slot: {choice.Index} ({choice.CharacterPackage}, suit {choice.Suit}) instead of the game's {index}");
             }
-            return RobinSlot;
+            return choice.Index;
         }
         catch (Exception e)
         {
-            Log($"slot choice failed: {e.Message}; player 2 keeps slot {index}");
+            Log($"slot choice failed: {e.Message}; the player keeps slot {index}");
             return index;
         }
     }
 
-    // Loads Robin's data once per map and puts it in slot 1. False if player 2 should keep the game's slot.
-    static bool PrepareRobinSlot()
+    // Loads the player's chosen data once per map and puts it in his slot. False if he should keep the game's slot.
+    static bool PrepareSlot(Choice choice)
     {
         var gri = Game.GetGameRI();
         ref var slot0 = ref gri.PlayerCharacters_0;
-        ref var slot = ref gri.PlayerCharacters_1;
+        ref var slot = ref SlotRef(gri, choice.Index);
         var worldPtr = Game.GetWorldInfo().Ptr;
         if (worldPtr != s_world)
         {
             s_world = worldPtr;
-            s_failedThisMap = false;
-            s_answeredRobin = false;
-            s_slotChangeLogged = false;
+            foreach (var each in s_choices)
+            {
+                each.FailedThisMap = false;
+                each.Answered = false;
+                each.SlotChangeLogged = false;
+            }
             ReadConfig("new map");
         }
 
-        if (IsValid(s_data) && IsValid(s_mesh) && slot.CharacterData?.Ptr == s_data!.Ptr && slot.MeshData?.Ptr == s_mesh!.Ptr)
+        if (IsValid(choice.Data) && IsValid(choice.Mesh) && slot.CharacterData?.Ptr == choice.Data!.Ptr && slot.MeshData?.Ptr == choice.Mesh!.Ptr)
         {
             return true;
         }
-        if (s_failedThisMap)
+        if (choice.FailedThisMap)
         {
             return false;
         }
 
         var started = Environment.TickCount64;
-        if (!IsValid(s_data))
+        if (!IsValid(choice.Data))
         {
-            s_data = Load<RAddContentPlayerCharacter>(s_characterPackage);
+            choice.Data = Load<RAddContentPlayerCharacter>(choice.CharacterPackage);
         }
-        if (!IsValid(s_mesh))
+        if (!IsValid(choice.Mesh))
         {
-            s_mesh = null;
-            foreach (var suit in new[] { s_suitPackage, $"{s_characterPackage}_Std" }.Distinct(StringComparer.OrdinalIgnoreCase))
+            choice.Mesh = null;
+            foreach (var suit in new[] { choice.SuitPackage, $"{choice.CharacterPackage}_Std" }.Distinct(StringComparer.OrdinalIgnoreCase))
             {
-                s_mesh = Load<RAddContentPlayerCharacterMesh>(suit);
-                if (IsValid(s_mesh))
+                choice.Mesh = Load<RAddContentPlayerCharacterMesh>(suit);
+                if (IsValid(choice.Mesh))
                 {
-                    s_suit = suit;
+                    choice.Suit = suit;
                     break;
                 }
                 Log($"suit package {suit} not found");
             }
         }
         var took = Environment.TickCount64 - started;
-        if (!IsValid(s_data) || !IsValid(s_mesh) || s_data!.PlayerClass is null)
+        if (!IsValid(choice.Data) || !IsValid(choice.Mesh) || choice.Data!.PlayerClass is null)
         {
-            s_failedThisMap = true;
-            Log($"{s_characterPackage} not available ({took} ms): character data {Path(s_data)} (class {Path(s_data?.PlayerClass)}), suit {Path(s_mesh)}; player 2 keeps the game's character in this map");
+            choice.FailedThisMap = true;
+            Log($"{choice.CharacterPackage} not available ({took} ms): character data {Path(choice.Data)} (class {Path(choice.Data?.PlayerClass)}), suit {Path(choice.Mesh)}; player {choice.Number} keeps the game's character in this map");
             return false;
         }
 
-        // Version 4: the same character and suit as player 1's (Batman in his Std suit in the story, or
-        // the character player 1 picked in a Challenge map): player 2 simply gets the game's own slot.
-        if (slot0.CharacterData?.Ptr == s_data!.Ptr && slot0.MeshData?.Ptr == s_mesh!.Ptr)
+        // The same character and suit as player 1's: the player simply gets the game's own slot.
+        if (slot0.CharacterData?.Ptr == choice.Data!.Ptr && slot0.MeshData?.Ptr == choice.Mesh!.Ptr)
         {
-            if (!s_answeredRobin)
+            if (!choice.Answered)
             {
-                s_answeredRobin = true;
-                Log($"player 2's character {s_characterPackage}, suit {s_suit}, is player 1's: player 2 keeps the game's slot 0");
+                choice.Answered = true;
+                Log($"player {choice.Number}'s character {choice.CharacterPackage}, suit {choice.Suit}, is player 1's: player {choice.Number} keeps the game's slot 0");
             }
-            s_sameAsPlayer1 = true;
+            choice.SameAsPlayer1 = true;
             return false;
         }
-        s_sameAsPlayer1 = false;
+        choice.SameAsPlayer1 = false;
 
         var before = Describe(slot);
-        slot.CharacterData = s_data;
-        slot.MeshData = s_mesh;
-        slot.CharacterName = s_mesh!.Outer?.Name ?? s_mesh.Name;
+        slot.CharacterData = choice.Data;
+        slot.MeshData = choice.Mesh;
+        slot.CharacterName = choice.Mesh!.Outer?.Name ?? choice.Mesh.Name;
         if (slot.MeshName.ToString() is null or "")
         {
-            slot.MeshName = new FString(s_suit);
+            slot.MeshName = new FString(choice.Suit);
         }
         slot.DamageLevel = 0;
-        Log($"{s_characterPackage} loaded in {took} ms; slot {RobinSlot} was {before}, now {Describe(slot)}");
-        Log($"  player 2's character data: class {Path(s_data.PlayerClass)}, acronym {s_data.CharacterAcronym}; suit: main {Path(s_mesh.MainMesh)}, body {Path(s_mesh.BodyMesh)}, cape {Path(s_mesh.CapeMesh)}, physics {Path(s_mesh.PhysicsAsset)}");
+        Log($"{choice.CharacterPackage} loaded in {took} ms for player {choice.Number}; slot {choice.Index} was {before}, now {Describe(slot)}");
+        Log($"  player {choice.Number}'s character data: class {Path(choice.Data.PlayerClass)}, acronym {choice.Data.CharacterAcronym}; suit: main {Path(choice.Mesh.MainMesh)}, body {Path(choice.Mesh.BodyMesh)}, cape {Path(choice.Mesh.CapeMesh)}, physics {Path(choice.Mesh.PhysicsAsset)}");
         return true;
     }
 
@@ -512,17 +762,34 @@ public class AO_Robin : Script
     [Redirect(typeof(RGameInfo), nameof(RGameInfo.SpawnDefaultPawnFor))]
     public static Pawn SpawnDefaultPawnForRedirect(RGameInfo self, Controller NewPlayer, NavigationPoint StartSpot)
     {
-        var pawn = self.SpawnDefaultPawnFor(NewPlayer, StartSpot);
+        Choice? spawning = null;
         try
         {
-            if (NewPlayer is null || !IsPlayer2(NewPlayer) || self.IsFrontend())
+            spawning = NewPlayer is not null && !self.IsFrontend() ? ChoiceFor(NewPlayer) : null;
+        }
+        catch (Exception)
+        {
+        }
+        Pawn pawn;
+        s_spawningFor = spawning;
+        try
+        {
+            pawn = self.SpawnDefaultPawnFor(NewPlayer, StartSpot);
+        }
+        finally
+        {
+            s_spawningFor = null;
+        }
+        try
+        {
+            if (spawning is not { } choice)
             {
                 return pawn;
             }
-            Log($"player 2's character spawned: {Name(pawn)} (class {ClassPath(pawn)}) at {Name(StartSpot)}");
-            if (pawn is null && s_answeredRobin && !s_sameAsPlayer1)
+            Log($"player {choice.Number}'s character spawned: {Name(pawn)} (class {ClassPath(pawn)}) at {Name(StartSpot)}");
+            if (pawn is null && choice.Answered && !choice.SameAsPlayer1)
             {
-                // Robin's character could not be spawned: spawn the game's own character instead.
+                // The chosen character could not be spawned: spawn the game's own character instead.
                 s_forceGameAnswer = true;
                 try
                 {
@@ -532,12 +799,13 @@ public class AO_Robin : Script
                 {
                     s_forceGameAnswer = false;
                 }
-                s_failedThisMap = true;
-                Log($"  {s_characterPackage} could not be spawned; player 2 gets the game's character: {Name(pawn)} (class {ClassPath(pawn)})");
+                choice.Answered = false;
+                choice.FailedThisMap = true;
+                Log($"  {choice.CharacterPackage} could not be spawned; player {choice.Number} gets the game's character: {Name(pawn)} (class {ClassPath(pawn)})");
             }
-            if (pawn is RPawnPlayer player && IsOurCharacter(player, true))
+            if (pawn is RPawnPlayer player && IsOurCharacter(choice, player, true))
             {
-                FixMesh(player, false, "just spawned");
+                Log($"  player {choice.Number}'s parts after the spawn: {Parts(player)}");
             }
         }
         catch (Exception e)
@@ -552,17 +820,33 @@ public class AO_Robin : Script
     [Redirect(typeof(RPawnPlayer), nameof(RPawnPlayer.SetupPlayerMesh))]
     public static void SetupPlayerMeshRedirect(RPawnPlayer self, bool InPlay)
     {
+        // Version 5a: an extra player whose class the game would find first in another slot gets his own suit
+        // here, with the same call the game makes (see the header)
+        try
+        {
+            var choice = s_spawningFor ?? OwnerChoice(self);
+            if (choice is not null && IsOurCharacter(choice, self, true) && FirstSlotWithClass(self) != choice.Index)
+            {
+                self.ApplyMeshData(choice.Mesh, InPlay);
+                s_setupCalls++;
+                if (s_setupCalls <= 40)
+                {
+                    Log($"SetupPlayerMesh({(InPlay ? "in play" : "not in play")}) for player {choice.Number}'s {Name(self)}: his own suit {Path(choice.Mesh)} instead of slot {FirstSlotWithClass(self)}'s; head mesh now {Path(self.Mesh?.SkeletalMesh)}");
+                }
+                return;
+            }
+        }
+        catch (Exception e)
+        {
+            Log($"own-suit set-up failed: {e.Message}; the game's set-up is used");
+        }
         self.SetupPlayerMesh(InPlay);
         try
         {
             s_setupCalls++;
-            if (s_setupCalls <= 20)
+            if (s_setupCalls <= 40)
             {
                 Log($"SetupPlayerMesh({(InPlay ? "in play" : "not in play")}) for {WhoPawn(self)} {Name(self)} (class {ClassPath(self)}): head mesh now {Path(self.Mesh?.SkeletalMesh)}");
-            }
-            if (IsOurCharacter(self, false))
-            {
-                FixMesh(self, InPlay, "after the game's SetupPlayerMesh");
             }
         }
         catch (Exception e)
@@ -571,43 +855,83 @@ public class AO_Robin : Script
         }
     }
 
-    // Version 4: player 2's own character (never player 1's, also when both have the same class), of the
-    // chosen character's class, in a map where player 2 was given slot 1
-    static bool IsOurCharacter(RPawnPlayer pawn, bool knownPlayer2)
+    // Version 5a: the first slot (0-7) whose character data has this character's class, as GetPlayerConfig picks it
+    static int FirstSlotWithClass(RPawnPlayer pawn)
     {
-        if (!s_answeredRobin || s_sameAsPlayer1 || !IsValid(s_data) || !IsValid(s_mesh) || s_data!.PlayerClass is not { } chosenClass || pawn.Class?.Ptr != chosenClass.Ptr)
+        var gri = Game.GetGameRI();
+        var cls = pawn.Class?.Ptr ?? IntPtr.Zero;
+        for (var i = 0; i < 8; i++)
+        {
+            var slotClass = i switch
+            {
+                0 => gri.PlayerCharacters_0.CharacterData?.PlayerClass,
+                1 => gri.PlayerCharacters_1.CharacterData?.PlayerClass,
+                2 => gri.PlayerCharacters_2.CharacterData?.PlayerClass,
+                3 => gri.PlayerCharacters_3.CharacterData?.PlayerClass,
+                4 => gri.PlayerCharacters_4.CharacterData?.PlayerClass,
+                5 => gri.PlayerCharacters_5.CharacterData?.PlayerClass,
+                6 => gri.PlayerCharacters_6.CharacterData?.PlayerClass,
+                _ => gri.PlayerCharacters_7.CharacterData?.PlayerClass,
+            };
+            if (slotClass is not null && slotClass.Ptr == cls)
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // Version 5a: the choice of the extra player who controls this character, or null
+    static Choice? OwnerChoice(Pawn pawn)
+    {
+        var players = Game.GetEngine().GamePlayers;
+        foreach (var choice in s_choices)
+        {
+            if (players.Count > choice.Index && players[choice.Index]?.Actor?.Pawn is { } own && own.Ptr == pawn.Ptr)
+            {
+                return choice;
+            }
+        }
+        return null;
+    }
+
+    // The player's own character (never player 1's, also when both have the same class), of the chosen
+    // character's class, in a map where the player was given his own slot
+    static bool IsOurCharacter(Choice choice, RPawnPlayer pawn, bool known)
+    {
+        if (!choice.Answered || choice.SameAsPlayer1 || !IsValid(choice.Data) || !IsValid(choice.Mesh) || choice.Data!.PlayerClass is not { } chosenClass || pawn.Class?.Ptr != chosenClass.Ptr)
         {
             return false;
         }
-        if (knownPlayer2)
+        if (known)
         {
             return true;
         }
         var players = Game.GetEngine().GamePlayers;
-        return players.Count >= 2 && players[1]?.Actor?.Pawn is { } p2 && p2.Ptr == pawn.Ptr;
+        return players.Count > choice.Index && players[choice.Index]?.Actor?.Pawn is { } own && own.Ptr == pawn.Ptr;
     }
 
-    static void FixMesh(RPawnPlayer pawn, bool inPlay, string why)
+    static void FixMesh(Choice choice, RPawnPlayer pawn, bool inPlay, string why)
     {
-        var main = s_mesh!.MainMesh;
+        var main = choice.Mesh!.MainMesh;
         var current = pawn.Mesh?.SkeletalMesh;
         if (main is null || (current is not null && current.Ptr == main.Ptr))
         {
             return;
         }
         var now = Environment.TickCount64;
-        if (why == "watch" && now - s_lastMeshFix < MeshFixIntervalMs)
+        if (why == "watch" && now - choice.LastMeshFix < MeshFixIntervalMs)
         {
-            return; // version 4: the watch re-applies at most once every 2 s (no overall limit)
+            return; // the watch re-applies at most once every 2 s (no overall limit)
         }
-        s_lastMeshFix = now;
-        s_meshFixes++;
-        var logIt = s_meshFixes <= LoggedMeshFixes || s_meshFixes % 50 == 0;
+        choice.LastMeshFix = now;
+        choice.MeshFixes++;
+        var logIt = choice.MeshFixes <= LoggedMeshFixes || choice.MeshFixes % 50 == 0;
         if (logIt)
         {
-            Log($"player 2's {s_characterPackage} wears {Path(current)} ({why}); applying the chosen suit {Path(s_mesh)} ({(inPlay ? "in play" : "not in play")}), time {s_meshFixes}{(s_meshFixes == LoggedMeshFixes ? " (from now on every 50th is logged)" : "")}");
+            Log($"player {choice.Number}'s {choice.CharacterPackage} wears {Path(current)} ({why}); applying the chosen suit {Path(choice.Mesh)} ({(inPlay ? "in play" : "not in play")}), time {choice.MeshFixes}{(choice.MeshFixes == LoggedMeshFixes ? " (from now on every 50th is logged)" : "")}");
         }
-        pawn.ApplyMeshData(s_mesh, inPlay);
+        pawn.ApplyMeshData(choice.Mesh, inPlay);
         if (logIt)
         {
             Log($"  after: {Parts(pawn)}");
@@ -628,46 +952,52 @@ public class AO_Robin : Script
         {
             if (Game.GetGameInfo() is not RGameInfo gi || gi.IsFrontend())
             {
-                s_p2Pawn = IntPtr.Zero;
+                foreach (var each in s_choices)
+                {
+                    each.Pawn = IntPtr.Zero;
+                }
                 return;
             }
             var players = Game.GetEngine().GamePlayers;
-            if (players.Count < 2 || players[1]?.Actor is not RPlayerController c2)
-            {
-                return;
-            }
-            var pawn = c2.Pawn;
-            var pawnPtr = pawn?.Ptr ?? IntPtr.Zero;
-            if (pawnPtr != s_p2Pawn)
-            {
-                s_p2Pawn = pawnPtr;
-                s_meshFixes = 0;
-                if (pawn is not null)
-                {
-                    s_reportAt = now + 3000;
-                    s_secondReportAt = now + 30000;
-                }
-            }
-            if (pawn is RPawnPlayer player && IsOurCharacter(player, true))
-            {
-                FixMesh(player, true, "watch");
-            }
             var gri = Game.GetGameRI();
-            if (IsValid(s_data) && !s_slotChangeLogged && s_answeredRobin && Game.GetWorldInfo().Ptr == s_world
-                && gri.PlayerCharacters_1.CharacterData?.Ptr != s_data!.Ptr)
+            foreach (var choice in s_choices)
             {
-                s_slotChangeLogged = true;
-                Log($"slot {RobinSlot} was changed by the game: now {Describe(gri.PlayerCharacters_1)}");
-            }
-            if (s_reportAt != 0 && now >= s_reportAt)
-            {
-                s_reportAt = 0;
-                Report(c2);
-            }
-            if (s_secondReportAt != 0 && now >= s_secondReportAt)
-            {
-                s_secondReportAt = 0;
-                Report(c2);
+                if (players.Count <= choice.Index || players[choice.Index]?.Actor is not RPlayerController controller)
+                {
+                    continue;
+                }
+                var pawn = controller.Pawn;
+                var pawnPtr = pawn?.Ptr ?? IntPtr.Zero;
+                if (pawnPtr != choice.Pawn)
+                {
+                    choice.Pawn = pawnPtr;
+                    choice.MeshFixes = 0;
+                    if (pawn is not null)
+                    {
+                        choice.ReportAt = now + 3000;
+                        choice.SecondReportAt = now + 30000;
+                    }
+                }
+                if (pawn is RPawnPlayer player && IsOurCharacter(choice, player, true))
+                {
+                    FixMesh(choice, player, true, "watch");
+                }
+                if (IsValid(choice.Data) && !choice.SlotChangeLogged && choice.Answered && Game.GetWorldInfo().Ptr == s_world
+                    && SlotRef(gri, choice.Index).CharacterData?.Ptr != choice.Data!.Ptr)
+                {
+                    choice.SlotChangeLogged = true;
+                    Log($"slot {choice.Index} was changed by the game: now {Describe(SlotRef(gri, choice.Index))}");
+                }
+                if (choice.ReportAt != 0 && now >= choice.ReportAt)
+                {
+                    choice.ReportAt = 0;
+                    Report(choice, controller);
+                }
+                if (choice.SecondReportAt != 0 && now >= choice.SecondReportAt)
+                {
+                    choice.SecondReportAt = 0;
+                    Report(choice, controller);
+                }
             }
         }
         catch (Exception e)
@@ -676,20 +1006,20 @@ public class AO_Robin : Script
         }
     }
 
-    static void Report(RPlayerController c2)
+    static void Report(Choice choice, RPlayerController controller)
     {
         var gri = Game.GetGameRI();
-        Log($"report: slot 0 {Describe(gri.PlayerCharacters_0)}; slot {RobinSlot} {Describe(gri.PlayerCharacters_1)}");
-        var pawn = c2.Pawn;
+        Log($"report: slot 0 {Describe(gri.PlayerCharacters_0)}; slot {choice.Index} {Describe(SlotRef(gri, choice.Index))}");
+        var pawn = controller.Pawn;
         if (pawn is null)
         {
-            Log("  player 2 has no character");
+            Log($"  player {choice.Number} has no character");
             return;
         }
-        var text = new StringBuilder($"  player 2: {Name(pawn)}, class {ClassPath(pawn)}");
+        var text = new StringBuilder($"  player {choice.Number}: {Name(pawn)}, class {ClassPath(pawn)}");
         try
         {
-            text.Append($", character name {c2.GetCharacterName()}");
+            text.Append($", character name {controller.GetCharacterName()}");
         }
         catch (Exception)
         {
@@ -701,8 +1031,8 @@ public class AO_Robin : Script
         {
             gadgets.Add(Name(item.Class));
         }
-        Log($"  player 2's inventory ({gadgets.Count}): {string.Join(", ", gadgets)}");
-        Log($"  player 2's detective-mode device: {Name(c2.CurrentForensicsDevice)} (class {ClassPath(c2.CurrentForensicsDevice)})");
+        Log($"  player {choice.Number}'s inventory ({gadgets.Count}): {string.Join(", ", gadgets)}");
+        Log($"  player {choice.Number}'s detective-mode device: {Name(controller.CurrentForensicsDevice)} (class {ClassPath(controller.CurrentForensicsDevice)})");
         var players = Game.GetEngine().GamePlayers;
         if (players[0]?.Actor?.Pawn is { } p1)
         {
@@ -712,10 +1042,18 @@ public class AO_Robin : Script
 
     // ---------------------------------------------------------------- helpers
 
-    static bool IsPlayer2(Controller controller)
+    // Version 5: the choice of the extra player with this controller (players 2 to 4), or null
+    static Choice? ChoiceFor(Controller controller)
     {
         var players = Game.GetEngine().GamePlayers;
-        return players.Count >= 2 && players[1]?.Actor is { } second && second.Ptr == controller.Ptr;
+        for (var i = 1; i < players.Count && i <= ExtraPlayers; i++)
+        {
+            if (players[i]?.Actor is { } actor && actor.Ptr == controller.Ptr)
+            {
+                return s_choices[i - 1];
+            }
+        }
+        return null;
     }
 
     static bool IsValid(GameObject? obj) => obj is not null && obj.IsValid;

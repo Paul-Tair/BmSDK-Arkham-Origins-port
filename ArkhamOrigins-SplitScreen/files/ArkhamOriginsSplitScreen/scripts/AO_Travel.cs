@@ -51,6 +51,37 @@ using BmSDK.Engine;
 //     between them, he is left where he is. Gives up after 30 s.
 //   - as before, the doors' code always moves player 1 (WorldInfo.Game.GetPC()), so a door opened by
 //     player 2 takes player 1 through it, and player 2 follows him. Each door move is logged.
+//
+// Version 4 (for 2.0; after 1.0 the user found that player 2 follows through doors to a new area but not
+// through a door to the next room of the same area):
+//   - a door to the next room does not teleport player 1: in its Entering state the door
+//     (RLevelTransitionDoorBase) plays a walk-through animation on WorldInfo.Game.GetPC() (player 1), so
+//     SetPlayerLocation is never called. The door sets RPlayerController.bOpeningDoor on player 1's controller
+//     when he starts through it and clears it when it has finished with him (only doors set or clear this
+//     flag). When the flag goes from set to clear and no door follow is already running (a door that does
+//     teleport has started one by then), the same follow as for those doors starts: player 2 is held where he
+//     is, then once player 1 has not been moved for 0.6 s, is out of any level transition and stands on the
+//     ground, player 2 is put beside him - unless he is already within 300 units with nothing between them.
+//
+// Version 5 (2.0, players 3 and 4): everything above that was done for player 2 is done for each extra player
+// (players 2, 3 and 4), each held on his own spot and put beside player 1 on his own; a player already near player 1
+// is left alone. T moves every other player next to player 1, Y moves every other player next to player 2. When
+// several players are put beside the same player they take different spots (right of, left of, behind, in front
+// of), each tried in turn from a different first choice.
+//
+// Version 6 (challenge maps, user: "when you press start or at the beginning of a new round in a combat map, player
+// two is stuck and can't move. Teleporting does get them out"): challenge maps place player 1 with start points
+// and teleports (RPlayerStartInLevel.MovePlayerHere and other far moves) at the start and between rounds. This
+// script then held the other players where they were until player 1 had "arrived" (on the ground, levels not
+// locked, ...) - the hold that keeps a player from falling through unloaded floors in the story. A challenge map
+// is loaded whole, so the hold is not needed there, and its wait could last up to 30-60 s, which is the stuck
+// player; T ends every hold, which is why teleporting freed him. Now, in a challenge map (RGameInfo.GameMode =
+// EGM_Challenge):
+//   - nobody is held: when the game places or moves player 1, or the characters are new, every other player is
+//     moved next to player 1 (as with T) 0.8-1 s after the game's last move of player 1;
+//   - at the start of every round of a combat challenge (RSeqAct_CombatChallengeWave started through its first
+//     input), every other player is moved next to player 1 1.5 s later, as if T had been pressed.
+// The story is unchanged.
 [Script]
 public class AO_Travel : Script
 {
@@ -63,20 +94,29 @@ public class AO_Travel : Script
     const float GroundBelow = 300f;
     const float AboveDistance = 200f;
     const float HoldSlack = 20f;
-    const int MaxLogLines = 200;
+    const int MaxLogLines = 600;
 
+    // Version 5: index = player number - 1 (index 0 is player 1, who is never held)
+    const int MaxPlayers = 4;
     static bool s_haveLast;
-    static IntPtr s_lastP1Pawn, s_lastP2Pawn;
-    static Vector3 s_lastP1, s_lastP2;
+    static IntPtr s_lastP1Pawn;
+    static Vector3 s_lastP1;
+    static readonly IntPtr[] s_lastPawn = new IntPtr[MaxPlayers];
+    static readonly Vector3[] s_last = new Vector3[MaxPlayers];
 
-    static bool s_holding;
-    static Vector3 s_holdSpot;
+    static readonly bool[] s_holding = new bool[MaxPlayers];
+    static readonly Vector3[] s_holdSpot = new Vector3[MaxPlayers];
     static long s_lastJump;
-    static long s_holdStart;
-    static int s_holdResets;
+    static readonly long[] s_holdStart = new long[MaxPlayers];
+    static readonly int[] s_holdResets = new int[MaxPlayers];
     static int s_logLines;
     static bool s_errorLogged;
-    static int s_moveRequest; // 1 = T (player 2 to player 1), 2 = Y (player 1 to player 2)
+    static int s_moveRequest; // 1 = T (every other player to player 1), 2 = Y (every other player to player 2)
+
+    // Version 6: challenge maps - every other player moved next to player 1 at this time (0 = none)
+    static long s_autoMoveAt;
+    static string s_autoReason = "";
+    static int s_challengeLogs;
 
     // Version 3: doors and level start points
     const long DoorSettleMs = 600;
@@ -87,13 +127,17 @@ public class AO_Travel : Script
     static long s_doorStart, s_doorLastMove;
     static int s_doorCalls;
     static string s_doorName = "";
-    static Vector3 s_doorP2Spot;
+    static readonly Vector3[] s_doorSpot = new Vector3[MaxPlayers];
     static int s_doorErrors;
     static int s_p2DoorLogs;
 
+    // Version 4: doors to the next room of the same area
+    static bool s_p1WasOpeningDoor;
+    static int s_roomDoors;
+
     public override void Main()
     {
-        Debug.Log("AO_Travel v3: loaded (player 2 follows player 1 through doors, when the game moves player 1 far, and after a map load; T = all players to player 1, Y = all players to player 2)");
+        Debug.Log("AO_Travel v6: loaded (challenge maps: no holding; every other player is moved next to player 1 when the game places player 1 and at the start of each combat round; every extra player, up to 4 players, follows player 1 through doors (also to the next room), when the game moves player 1 far, and after a map load; T = all players to player 1, Y = all players to player 2)");
     }
 
     // A door, vent or other passage moves player 1 (every frame while the other side loads)
@@ -130,10 +174,9 @@ public class AO_Travel : Script
                 return;
             }
             var c1 = players[0]?.Actor;
-            var c2 = players[1]?.Actor;
             var p1 = c1?.Pawn;
-            var p2 = c2?.Pawn;
-            if (c1 is null || c2 is null || p1 is null || p2 is null || p1.Health <= 0 || p2.Health <= 0)
+            var extras = Extras(players);
+            if (c1 is null || p1 is null || p1.Health <= 0 || extras.Count == 0)
             {
                 return;
             }
@@ -142,23 +185,30 @@ public class AO_Travel : Script
                 if (s_p2DoorLogs < 5)
                 {
                     s_p2DoorLogs++;
-                    Log($"the game moved {(moved.Ptr == c2.Ptr ? "player 2" : "another controller")} through {Describe(transition)}; nothing done");
+                    var index = ControllerIndex(players, moved);
+                    Log($"the game moved {(index > 0 ? $"player {index + 1}" : "another controller")} through {Describe(transition)}; nothing done");
                 }
                 return;
             }
             var now = Environment.TickCount64;
+            if (InChallenge())
+            {
+                // Version 6: a challenge map is loaded whole; nobody is held, everyone follows once the game is done
+                ScheduleAutoMove($"challenge map: {Describe(transition)} placed player 1", 800);
+                return;
+            }
             if (!s_doorFollow)
             {
                 s_doorFollow = true;
                 s_doorStart = now;
                 s_doorCalls = 0;
-                s_doorP2Spot = p2.Location;
                 s_doorName = Describe(transition);
-                if (s_holding)
+                foreach (var (k, pawn) in extras)
                 {
-                    s_holding = false; // the door's own follow takes over
+                    s_doorSpot[k] = pawn.Location;
+                    s_holding[k] = false; // the door's own follow takes over
                 }
-                Log($"player 1 is being moved by {s_doorName} (to {Format(p1.Location)}); player 2 is held at {Format(s_doorP2Spot)}, {Vector3.Distance(p1.Location, p2.Location):F0} units away, until the move is over");
+                Log($"player 1 is being moved by {s_doorName} (to {Format(p1.Location)}); {Names(extras)} held where they are ({string.Join(", ", extras.Select(e => $"P{e.Index + 1} {Vector3.Distance(p1.Location, e.Pawn.Location):F0} units away"))}) until the move is over");
             }
             s_doorLastMove = now;
             s_doorCalls++;
@@ -173,6 +223,117 @@ public class AO_Travel : Script
         }
     }
 
+    // Version 6: challenge mode (challenge maps of every kind)
+    static bool InChallenge()
+    {
+        try
+        {
+            return Game.GetGameInfo() is RGameInfo { GameMode: RGameInfo.EGameModes.EGM_Challenge };
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    // Version 6: every other player is moved next to player 1 delayMs from now (a later call moves the time on)
+    public static void ScheduleAutoMove(string reason, long delayMs)
+    {
+        var at = Environment.TickCount64 + delayMs;
+        if (s_autoMoveAt == 0 || at > s_autoMoveAt)
+        {
+            s_autoMoveAt = at;
+        }
+        if (s_autoReason != reason && s_challengeLogs < 200)
+        {
+            s_challengeLogs++;
+            Log($"{reason}: every other player will be moved next to player 1 in {delayMs / 1000.0:0.0} s");
+        }
+        s_autoReason = reason;
+    }
+
+    // Version 6: the start of a round of a combat challenge (the wave's first input; its second input ends the round)
+    [Redirect(typeof(RSeqAct_CombatChallengeWave), nameof(RSeqAct_CombatChallengeWave.Activated))]
+    public static void WaveActivatedRedirect(RSeqAct_CombatChallengeWave self)
+    {
+        var start = false;
+        try
+        {
+            var links = self.InputLinks;
+            start = links.Count > 0 && links[0].bHasImpulse;
+        }
+        catch (Exception)
+        {
+            start = false;
+        }
+        self.Activated();
+        if (!start)
+        {
+            return;
+        }
+        try
+        {
+            if (Game.GetEngine().GamePlayers.Count >= 2)
+            {
+                var round = Game.GetGameInfo().ChallengeManager?.CombatRound ?? -1;
+                ScheduleAutoMove($"combat challenge: round {round + 1} starts", 1500);
+            }
+        }
+        catch (Exception e)
+        {
+            if (s_challengeLogs++ < 200)
+            {
+                Log($"combat round start not handled: {e.Message}");
+            }
+        }
+    }
+
+    // Version 5: players 2 to 4 with a living character, with their number - 1
+    static List<(int Index, Pawn Pawn)> Extras(TArray<LocalPlayer> players)
+    {
+        var list = new List<(int Index, Pawn Pawn)>();
+        for (var k = 1; k < players.Count && k < MaxPlayers; k++)
+        {
+            if (players[k]?.Actor?.Pawn is { } pawn && pawn.Health > 0)
+            {
+                list.Add((k, pawn));
+            }
+        }
+        return list;
+    }
+
+    static int ControllerIndex(TArray<LocalPlayer> players, Controller controller)
+    {
+        for (var k = 0; k < players.Count; k++)
+        {
+            if (players[k]?.Actor is { } own && own.Ptr == controller.Ptr)
+            {
+                return k;
+            }
+        }
+        return -1;
+    }
+
+    static string Names(List<(int Index, Pawn Pawn)> extras) =>
+        extras.Count == 1 ? $"player {extras[0].Index + 1} is" : $"players {string.Join(", ", extras.Select(e => e.Index + 1))} are";
+
+    // Version 4: the door's walk-through is over; follow as after a door that teleports player 1
+    static void StartRoomDoorFollow(Pawn p1, List<(int Index, Pawn Pawn)> extras, long now)
+    {
+        s_roomDoors++;
+        s_doorFollow = true;
+        s_doorStart = now;
+        s_doorLastMove = now;
+        s_doorCalls = 1;
+        s_doorName = "a door to the next room";
+        foreach (var (k, pawn) in extras)
+        {
+            s_doorSpot[k] = pawn.Location;
+            s_holding[k] = false; // the door follow takes over
+        }
+        Log($"player 1 has walked through a door to the next room (door {s_roomDoors} this session; now at {Format(p1.Location)}); {Names(extras)} held where they are until player 1 has settled");
+    }
+
     static string Describe(Actor actor)
     {
         try
@@ -185,20 +346,23 @@ public class AO_Travel : Script
         }
     }
 
-    // While a door moves player 1: hold player 2, then put him beside player 1
-    static void DoorFollow(Pawn p1, Pawn p2, long now)
+    // While a door moves player 1: hold the other players, then put each beside player 1
+    static void DoorFollow(Pawn p1, List<(int Index, Pawn Pawn)> extras, long now)
     {
         if (now - s_doorStart > DoorGiveUpMs)
         {
             s_doorFollow = false;
-            Log($"gave up following {s_doorName} after {DoorGiveUpMs / 1000} s (player 1 {Where(p1)}, physics {p1.Physics}, hidden {p1.bHidden}); player 2 let go where he is (T moves him to player 1)");
+            Log($"gave up following {s_doorName} after {DoorGiveUpMs / 1000} s (player 1 {Where(p1)}, physics {p1.Physics}, hidden {p1.bHidden}); the other players let go where they are (T moves them to player 1)");
             return;
         }
-        if (Vector3.Distance(p2.Location, s_doorP2Spot) > HoldSlack)
+        foreach (var (k, pawn) in extras)
         {
-            p2.SetLocation(s_doorP2Spot);
+            if (Vector3.Distance(pawn.Location, s_doorSpot[k]) > HoldSlack)
+            {
+                pawn.SetLocation(s_doorSpot[k]);
+            }
+            pawn.Velocity = Vector3.Zero;
         }
-        p2.Velocity = Vector3.Zero;
         if (now - s_doorLastMove < DoorSettleMs)
         {
             return;
@@ -215,14 +379,18 @@ public class AO_Travel : Script
             return;
         }
         s_doorFollow = false;
-        var apart = Vector3.Distance(p1.Location, p2.Location);
         var took = (now - s_doorStart) / 1000.0;
-        if (apart <= DoorNearEnough && p1.FastTrace(p2.Location, p1.Location, Vector3.Zero, false))
+        var slot = 0;
+        foreach (var (k, pawn) in extras)
         {
-            Log($"{s_doorName} is done ({s_doorCalls} moves, {took:0.0} s); player 2 is already {apart:F0} units from player 1 with nothing between them, left where he is");
-            return;
+            var apart = Vector3.Distance(p1.Location, pawn.Location);
+            if (apart <= DoorNearEnough && p1.FastTrace(pawn.Location, p1.Location, Vector3.Zero, false))
+            {
+                Log($"{s_doorName} is done ({s_doorCalls} moves, {took:0.0} s); player {k + 1} is already {apart:F0} units from player 1 with nothing between them, left where he is");
+                continue;
+            }
+            MoveNextTo(p1, 0, pawn, k, slot++, $"after {s_doorName} moved player 1 ({s_doorCalls} moves, {took:0.0} s)");
         }
-        MoveNextTo(p1, p2, 1, $"after {s_doorName} moved player 1 ({s_doorCalls} moves, {took:0.0} s)");
     }
 
     public override void OnKeyDown(Keys key)
@@ -246,7 +414,7 @@ public class AO_Travel : Script
         }
         catch (Exception e)
         {
-            s_holding = false;
+            Array.Clear(s_holding);
             if (!s_errorLogged)
             {
                 s_errorLogged = true;
@@ -261,27 +429,64 @@ public class AO_Travel : Script
         var players = Game.GetEngine().GamePlayers;
         var gi = Game.GetGameInfo();
         var p1 = players.Count > 0 ? players[0]?.Actor?.Pawn : null;
-        var p2 = players.Count > 1 ? players[1]?.Actor?.Pawn : null;
-        if (gi.IsFrontend() || p1 is null || p2 is null || p1.Health <= 0 || p2.Health <= 0)
+        var extras = gi.IsFrontend() || p1 is null || p1.Health <= 0 ? new List<(int Index, Pawn Pawn)>() : Extras(players);
+        // Version 5: a held player who is missing or not alive is let go
+        for (var k = 1; k < MaxPlayers; k++)
         {
-            if (s_holding)
+            if (s_holding[k] && !extras.Any(e => e.Index == k))
             {
-                Log("player 2 let go: a player is missing or not alive");
+                s_holding[k] = false;
+                Log($"player {k + 1} let go: he or player 1 is missing or not alive");
             }
-            s_holding = false;
+        }
+        if (extras.Count == 0)
+        {
             s_doorFollow = false;
             s_haveLast = false;
             s_moveRequest = 0;
+            s_autoMoveAt = 0;
+            s_p1WasOpeningDoor = false;
+            return;
+        }
+        p1 = p1!;
+        var p1Location = p1.Location;
+        var challenge = InChallenge();
+        if (challenge && (s_doorFollow || s_holding.Any(h => h)))
+        {
+            s_doorFollow = false;
+            Array.Clear(s_holding);
+            Log("challenge map: nobody is held here; every hold ended");
+        }
+
+        // Version 6: challenge maps - every other player next to player 1, as with T
+        if (s_autoMoveAt != 0 && now >= s_autoMoveAt && s_moveRequest == 0)
+        {
+            var reason = s_autoReason;
+            s_autoMoveAt = 0;
+            s_autoReason = "";
+            s_doorFollow = false;
+            Array.Clear(s_holding);
+            var autoSlot = 0;
+            foreach (var (k, pawn) in extras)
+            {
+                MoveNextTo(p1, 0, pawn, k, autoSlot++, reason);
+            }
+            Remember(p1, extras);
             return;
         }
 
-        var p1Location = p1.Location;
-        var p2Location = p2.Location;
+        // Version 4: player 1 has just finished walking through a door (to the next room of the same area)
+        var p1OpeningDoor = players[0]?.Actor is RPlayerController { bOpeningDoor: true };
+        if (!challenge && s_p1WasOpeningDoor && !p1OpeningDoor && !s_doorFollow && s_moveRequest == 0)
+        {
+            StartRoomDoorFollow(p1, extras, now);
+        }
+        s_p1WasOpeningDoor = p1OpeningDoor;
 
         if (s_doorFollow && s_moveRequest == 0)
         {
-            DoorFollow(p1, p2, now);
-            Remember(p1, p2);
+            DoorFollow(p1, extras, now);
+            Remember(p1, extras);
             return;
         }
 
@@ -289,114 +494,155 @@ public class AO_Travel : Script
         {
             var request = s_moveRequest;
             s_moveRequest = 0;
-            s_holding = false;
             s_doorFollow = false;
+            Array.Clear(s_holding);
             if (request == 1)
             {
-                MoveNextTo(p1, p2, 1, "T pressed");
+                var slot = 0;
+                foreach (var (k, pawn) in extras)
+                {
+                    MoveNextTo(p1, 0, pawn, k, slot++, "T pressed");
+                }
             }
-            else
+            else if (players.Count > 1 && players[1]?.Actor?.Pawn is { } p2 && p2.Health > 0)
             {
-                MoveNextTo(p2, p1, 0, "Y pressed");
+                // Y: every other player next to player 2
+                MoveNextTo(p2, 1, p1, 0, 0, "Y pressed");
+                var slot = 1;
+                foreach (var (k, pawn) in extras)
+                {
+                    if (k != 1)
+                    {
+                        MoveNextTo(p2, 1, pawn, k, slot++, "Y pressed");
+                    }
+                }
             }
-            Remember(p1, p2);
+            Remember(p1, extras);
             return;
         }
 
-        var newCharacters = !s_haveLast || s_lastP1Pawn != p1.Ptr || s_lastP2Pawn != p2.Ptr;
-        if (newCharacters)
+        var p1New = !s_haveLast || s_lastP1Pawn != p1.Ptr;
+        var p1Jump = s_haveLast && !p1New ? Vector3.Distance(p1Location, s_lastP1) : 0f;
+        var p1Jumped = p1Jump > JumpDistance;
+        if (p1Jumped)
         {
-            // Version 2: after a map load, checkpoint reload or respawn
-            var apart = Vector3.Distance(p1Location, p2Location);
-            if (apart > FarDistance && !s_holding)
-            {
-                s_holding = true;
-                s_holdSpot = p2Location;
-                s_holdStart = now;
-                s_holdResets = 0;
-                s_lastJump = now;
-                Log($"new characters (map load, checkpoint or respawn) with the players {apart:F0} units apart (player 1 at {Format(p1Location)}, {Where(p1)}); player 2 is held at {Format(s_holdSpot)} ({Where(p2)}) until player 1 has arrived");
-            }
+            s_lastJump = now;
         }
-        else
+        foreach (var (k, pawn) in extras)
         {
-            var p1Jump = Vector3.Distance(p1Location, s_lastP1);
-            var p2Jump = Vector3.Distance(p2Location, s_lastP2);
-            var apart = Vector3.Distance(p1Location, p2Location);
-            if (p1Jump > JumpDistance)
+            var location = pawn.Location;
+            var apart = Vector3.Distance(p1Location, location);
+            var newCharacters = p1New || s_lastPawn[k] != pawn.Ptr;
+            if (challenge)
             {
-                if (p2Jump > JumpDistance)
+                // Version 6: no holding in a challenge map; follow player 1 once the game has placed him
+                if (newCharacters && apart > FarDistance)
                 {
-                    Log($"both players were moved far in one frame (P1 {p1Jump:F0}, P2 {p2Jump:F0} units); nothing to do. Now {apart:F0} apart");
-                    s_holding = false;
+                    ScheduleAutoMove("challenge map: new characters far apart", 1000);
                 }
-                else if (apart > FarDistance || s_holding)
+                else if (!newCharacters && p1Jumped && apart > FarDistance)
                 {
-                    if (!s_holding)
-                    {
-                        s_holding = true;
-                        s_holdSpot = s_lastP2;
-                        s_holdStart = now;
-                        s_holdResets = 0;
-                        Log($"the game moved player 1 {p1Jump:F0} units in one frame (to {Format(p1Location)}, {Where(p1)}); player 2 is held at {Format(s_holdSpot)} ({Where(p2)}), {apart:F0} units away, until player 1 has arrived");
-                    }
-                    else
-                    {
-                        Log($"player 1 moved again, {p1Jump:F0} units (to {Format(p1Location)}, {Where(p1)}); still holding player 2");
-                    }
+                    ScheduleAutoMove("challenge map: the game moved player 1 far", 800);
+                }
+                continue;
+            }
+            if (newCharacters)
+            {
+                // Version 2: after a map load, checkpoint reload or respawn
+                if (apart > FarDistance && !s_holding[k])
+                {
+                    s_holding[k] = true;
+                    s_holdSpot[k] = location;
+                    s_holdStart[k] = now;
+                    s_holdResets[k] = 0;
                     s_lastJump = now;
+                    Log($"new characters (map load, checkpoint or respawn) with player 1 and player {k + 1} {apart:F0} units apart (player 1 at {Format(p1Location)}, {Where(p1)}); player {k + 1} is held at {Format(s_holdSpot[k])} ({Where(pawn)}) until player 1 has arrived");
+                }
+                continue;
+            }
+            if (!p1Jumped)
+            {
+                continue;
+            }
+            var jump = Vector3.Distance(location, s_last[k]);
+            if (jump > JumpDistance)
+            {
+                Log($"player 1 and player {k + 1} were moved far in one frame (P1 {p1Jump:F0}, P{k + 1} {jump:F0} units); nothing to do for him. Now {apart:F0} apart");
+                s_holding[k] = false;
+            }
+            else if (apart > FarDistance || s_holding[k])
+            {
+                if (!s_holding[k])
+                {
+                    s_holding[k] = true;
+                    s_holdSpot[k] = s_last[k];
+                    s_holdStart[k] = now;
+                    s_holdResets[k] = 0;
+                    Log($"the game moved player 1 {p1Jump:F0} units in one frame (to {Format(p1Location)}, {Where(p1)}); player {k + 1} is held at {Format(s_holdSpot[k])} ({Where(pawn)}), {apart:F0} units away, until player 1 has arrived");
                 }
                 else
                 {
-                    Log($"the game moved player 1 {p1Jump:F0} units in one frame (to {Format(p1Location)}, {Where(p1)}), but he is only {apart:F0} units from player 2; nothing to do");
+                    Log($"player 1 moved again, {p1Jump:F0} units (to {Format(p1Location)}, {Where(p1)}); still holding player {k + 1}");
                 }
+            }
+            else
+            {
+                Log($"the game moved player 1 {p1Jump:F0} units in one frame (to {Format(p1Location)}, {Where(p1)}), but he is only {apart:F0} units from player {k + 1}; nothing to do for him");
             }
         }
 
-        if (s_holding)
+        var holdSlot = 0;
+        foreach (var (k, pawn) in extras)
         {
-            Hold(p1, p2, now);
+            if (s_holding[k])
+            {
+                Hold(p1, pawn, k, holdSlot++, now);
+            }
         }
-        Remember(p1, p2);
+        Remember(p1, extras);
     }
 
-    static void Remember(Pawn p1, Pawn p2)
+    static void Remember(Pawn p1, List<(int Index, Pawn Pawn)> extras)
     {
         s_haveLast = true;
         s_lastP1Pawn = p1.Ptr;
-        s_lastP2Pawn = p2.Ptr;
         s_lastP1 = p1.Location;
-        s_lastP2 = p2.Location;
+        Array.Clear(s_lastPawn);
+        foreach (var (k, pawn) in extras)
+        {
+            s_lastPawn[k] = pawn.Ptr;
+            s_last[k] = pawn.Location;
+        }
     }
 
-    static void Hold(Pawn p1, Pawn p2, long now)
+    static void Hold(Pawn p1, Pawn p2, int k, int slot, long now)
     {
         if (Vector3.Distance(p1.Location, p2.Location) <= FarDistance)
         {
-            s_holding = false;
-            Log("player 1 is back near player 2; player 2 let go");
+            s_holding[k] = false;
+            Log($"player 1 is back near player {k + 1}; player {k + 1} let go");
             return;
         }
         if (now - s_lastJump > GiveUpMs)
         {
-            s_holding = false;
-            Log($"player 1 has not arrived {GiveUpMs / 1000} s after his last jump ({Where(p1)}, physics {p1.Physics}, hidden {p1.bHidden}); player 2 let go where he is (F3 moves him to player 1)");
+            s_holding[k] = false;
+            Log($"player 1 has not arrived {GiveUpMs / 1000} s after his last jump ({Where(p1)}, physics {p1.Physics}, hidden {p1.bHidden}); player {k + 1} let go where he is (T moves him to player 1)");
             return;
         }
 
         if (Arrived(p1, now, out var why))
         {
-            s_holding = false;
-            Log($"player 1 has arrived ({Where(p1)}, physics {p1.Physics}; held {(now - s_holdStart) / 1000.0:0.0} s, player 2 put back on his spot {s_holdResets} times)");
-            MoveNextTo(p1, p2, 1, "after player 1 was moved");
+            s_holding[k] = false;
+            Log($"player 1 has arrived ({Where(p1)}, physics {p1.Physics}; player {k + 1} held {(now - s_holdStart[k]) / 1000.0:0.0} s, put back on his spot {s_holdResets[k]} times)");
+            MoveNextTo(p1, 0, p2, k, slot, "after player 1 was moved");
             return;
         }
 
-        // Keep player 2 where he was
-        if (Vector3.Distance(p2.Location, s_holdSpot) > HoldSlack)
+        // Keep this player where he was
+        if (Vector3.Distance(p2.Location, s_holdSpot[k]) > HoldSlack)
         {
-            p2.SetLocation(s_holdSpot);
-            s_holdResets++;
+            p2.SetLocation(s_holdSpot[k]);
+            s_holdResets[k]++;
         }
         p2.Velocity = Vector3.Zero;
         _ = why;
@@ -440,24 +686,28 @@ public class AO_Travel : Script
         return false;
     }
 
-    // Put one player (mover, player number moverIndex + 1) next to the other (target)
-    static void MoveNextTo(Pawn target, Pawn mover, int moverIndex, string reason)
+    // Put one player (mover, player number moverIndex + 1) next to another (target, player number targetIndex + 1).
+    // Version 5: slot = which spot to try first (0 right of, 1 left of, 2 behind, 3 in front of), so that several
+    // players put beside the same one take different spots
+    static void MoveNextTo(Pawn target, int targetIndex, Pawn mover, int moverIndex, int slot, string reason)
     {
-        var targetName = moverIndex == 0 ? "player 2" : "player 1";
-        var moverName = moverIndex == 0 ? "player 1" : "player 2";
+        var targetName = $"player {targetIndex + 1}";
+        var moverName = $"player {moverIndex + 1}";
         var p1 = target;
         var p2 = mover;
         var p1Location = p1.Location;
         var yaw = p1.Rotation.Yaw * MathF.PI / 180f;
         var forward = new Vector3(MathF.Cos(yaw), MathF.Sin(yaw), 0f);
         var right = new Vector3(-MathF.Sin(yaw), MathF.Cos(yaw), 0f);
-        var candidates = new (string Name, Vector3 Offset)[]
+        var spots = new (string Name, Vector3 Offset)[]
         {
             ("right of", right * SideDistance),
             ("left of", -right * SideDistance),
             ("behind", -forward * SideDistance),
             ("in front of", forward * SideDistance),
         };
+        var first = ((slot % spots.Length) + spots.Length) % spots.Length;
+        var candidates = spots.Skip(first).Concat(spots.Take(first)).ToArray();
         var from = p2.Location;
         var placed = "";
         foreach (var (name, offset) in candidates)

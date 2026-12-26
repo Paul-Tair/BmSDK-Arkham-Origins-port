@@ -1,37 +1,45 @@
 name = "Arkham Origins Split-Screen"
-description = "Local two-player split-screen co-op for Batman: Arkham Origins"
+description = "Local split-screen co-op for Batman: Arkham Origins, for up to four players"
 
 # ---------------------------------------------------------------------------------------------------
-# Player 2's character
+# The characters of players 2, 3 and 4
 #
-# Open this file with Notepad, change the "players" line at the bottom, and save it.
+# The easy way: at the game's main menu choose Options > Split-screen, pick each player's character
+# and suit, and press Back. The game writes your choice into this file.
+#
+# Or by hand: open this file with Notepad, change the "players" list at the bottom, and save it.
 # The mod reads it when the game starts and again each time a map loads (starting the story, a
 # checkpoint, a fast travel, a loading screen), so the change shows from the next load.
 #
 # Keep the quotes, commas and square brackets exactly as they are. If this file stops being valid,
 # BmSDK cannot load the mod at the next start (BmSDK.log then says "Failed to load mod").
 #
-# Write player 2's character and suit as ["character", "suit"]:
+# The list has one line per player, in order: player 2, player 3, player 4. Each line is
+#   ["character", "suit"],
 #   character = the name of the character's file, without "_SF.upk"   (for example Playable_Batman)
 #   suit      = the end of the suit's file name                          (for example Noel, for the file
 #               Playable_Batman_Noel_SF.upk); "" means the character's Std suit
+# A player with no line is Batman in his standard suit.
 # The files are in SinglePlayer\BMGame\CookedPCConsole and SinglePlayer\DLC.
 # Every character and suit on your install is listed in SinglePlayer\Binaries\Win32\BmSDK.log after
 # the first start with the mod: search that file for "characters on this install".
 #
-# Examples (what is available depends on your DLC and mods):
-#   players = [ ["Playable_Batman", "Std"] ]        Batman, standard suit (the default)
-#   players = [ ["Playable_Batman", "Noel"] ]       Batman, Noel suit
-#   players = [ ["Playable_DeathStroke", ""] ]      Deathstroke
-#   players = [ ["Playable_Robin", "Alt"] ]         Robin, needs the Robin mod by DarkSheep
+# Examples of lines (what is available depends on your DLC and mods):
+#   ["Playable_Batman", "Std"],         Batman, standard suit (the default)
+#   ["Playable_Batman", "Noel"],        Batman, Noel suit
+#   ["Playable_DeathStroke", ""],       Deathstroke
+#   ["Playable_Robin", "Alt"],          Robin, needs the Robin mod by DarkSheep
+#   ["Playable_Cash2", "Std"],          the Joker, needs the Play As The Joker mod by DarkSheep
+#   ["Playable_NinjaBruce", ""],        Bruce Wayne from the Initiation DLC
 #
-# Batman and Robin have been played through story sections as player 2, and Deathstroke has been
-# tried briefly. Other characters have not been tested in the story and may have problems. Robin has
-# extra support in this mod (his own combat moves and gadget icons). If a character or suit can't be
-# loaded, player 2 stays Batman for that map (BmSDK.log says why).
+# Batman, Robin, Deathstroke, the Joker and Initiation Bruce have been played in the story. Other
+# characters have not been tested and may have problems. If a character or suit can't be loaded,
+# that player stays Batman for that map (BmSDK.log says why).
 # ---------------------------------------------------------------------------------------------------
 
 [options]
 players = [
+    ["Playable_Batman", "Std"],
+    ["Playable_Batman", "Std"],
     ["Playable_Batman", "Std"],
 ]

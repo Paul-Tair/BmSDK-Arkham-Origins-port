@@ -23,7 +23,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
 $PackageName    = 'Arkham Origins Split-Screen'
-$PackageVersion = '1.0.0'
+$PackageVersion = '1.1.0'
 $ModFolderName  = 'ArkhamOriginsSplitScreen'
 $ModDisplayName = 'Arkham Origins Split-Screen'      # the name = line of mod.toml
 $SteamAppId     = '209000'
@@ -239,19 +239,26 @@ function Read-Record([string]$path) {
     try { return ([System.IO.File]::ReadAllText($path) | ConvertFrom-Json) } catch { return $null }
 }
 
-# Player 2's character as written in a mod.toml (first two quoted texts after "players =")
-function Get-PlayerTwoText([string]$tomlPath) {
+# The characters of players 2, 3 and 4 as written in a mod.toml (pairs of quoted texts after "players =")
+function Get-PlayersText([string]$tomlPath) {
     try {
         $lines = [System.IO.File]::ReadAllLines($tomlPath) | Where-Object { $_ -notmatch '^\s*#' }
         $text = $lines -join "`n"
         $at = [regex]::Match($text, '(?im)^\s*players\s*=')
-        if (-not $at.Success) { return 'not set (Batman)' }
-        $values = [regex]::Matches($text.Substring($at.Index + $at.Length), '"([^"\n]*)"')
-        if ($values.Count -eq 0) { return 'not set (Batman)' }
-        $character = $values[0].Groups[1].Value
-        $suit = 'Std'
-        if ($values.Count -gt 1 -and $values[1].Groups[1].Value) { $suit = $values[1].Groups[1].Value }
-        return "$character, suit $suit"
+        if (-not $at.Success) { return 'not set (all Batman)' }
+        $rest = $text.Substring($at.Index + $at.Length)
+        $end = [regex]::Match($rest, '(?m)^\s*\]')
+        if ($end.Success) { $rest = $rest.Substring(0, $end.Index) }
+        $values = [regex]::Matches($rest, '"([^"\n]*)"')
+        if ($values.Count -eq 0) { return 'not set (all Batman)' }
+        $parts = @()
+        for ($i = 0; $i + 1 -lt $values.Count -and $parts.Count -lt 3; $i += 2) {
+            $suit = $values[$i + 1].Groups[1].Value
+            if (-not $suit) { $suit = 'Std' }
+            $parts += "player $($parts.Count + 2) $($values[$i].Groups[1].Value) $suit"
+        }
+        if ($parts.Count -eq 0) { return 'not set (all Batman)' }
+        return ($parts -join ', ')
     } catch {
         return 'could not be read'
     }
@@ -331,7 +338,7 @@ function Install-Mod([string]$singlePlayer) {
         }
         foreach ($file in $looseScripts) { Move-Aside $file.FullName $scriptsFolder (Join-Path $asideRoot 'Scripts') | Out-Null }
         if ($looseToml) {
-            Say "   Your old settings had player 2 as: $(Get-PlayerTwoText $looseToml)"
+            Say "   Your old settings had: $(Get-PlayersText $looseToml)"
             Move-Aside $looseToml $scriptsFolder (Join-Path $asideRoot 'Scripts') | Out-Null
         }
         Good 'Moved.'
@@ -378,7 +385,7 @@ function Install-Mod([string]$singlePlayer) {
     $keptSettings = $false
     if (Test-Path -LiteralPath $tomlTarget -PathType Leaf) {
         $keptSettings = $true
-        Good "Kept your settings file mod.toml (player 2: $(Get-PlayerTwoText $tomlTarget))."
+        Good "Kept your settings file mod.toml ($(Get-PlayersText $tomlTarget))."
     } else {
         Copy-Item -LiteralPath (Join-Path $PayloadRoot 'mod.toml') -Destination $tomlTarget -Force
         try { Unblock-File -LiteralPath $tomlTarget } catch { }
@@ -406,25 +413,33 @@ function Install-Mod([string]$singlePlayer) {
     $record.Add('createdModsFolder', $createdModsFolder)
     Write-Record $recordPath $record
 
-    Step 'Optional: the Robin mod'
+    Step 'Optional: other characters'
     $dlc = Join-Path $singlePlayer 'DLC'
-    $robin = $null
-    if (Test-Path -LiteralPath $dlc -PathType Container) {
-        $robin = Get-ChildItem -LiteralPath $dlc -Recurse -File -Filter 'Playable_Robin_SF.upk' -ErrorAction SilentlyContinue | Select-Object -First 1
-    }
-    if ($robin) {
-        Good "Robin is available ($($robin.FullName.Substring($singlePlayer.Length + 1)))."
-    } else {
-        Say '   The Robin mod is not installed. That is fine: it is only needed if you choose Robin'
-        Say '   for player 2 in mod.toml.'
+    $cooked = Join-Path $bmGame 'CookedPCConsole'
+    $optional = @(
+        @{ Name = 'Robin (Robin mod by DarkSheep)'; File = 'Playable_Robin_SF.upk' },
+        @{ Name = 'the Joker (Play As The Joker mod by DarkSheep)'; File = 'Playable_Cash2_SF.upk' }
+    )
+    foreach ($character in $optional) {
+        $found = $null
+        foreach ($folder in @($dlc, $cooked)) {
+            if (-not $found -and (Test-Path -LiteralPath $folder -PathType Container)) {
+                $found = Get-ChildItem -LiteralPath $folder -Recurse -File -Filter $character.File -ErrorAction SilentlyContinue | Select-Object -First 1
+            }
+        }
+        if ($found) {
+            Good "$($character.Name) is available."
+        } else {
+            Say "   $($character.Name) is not installed. That is fine: it is only needed to play as that character."
+        }
     }
 
     Step 'Finished'
     Good "$PackageName $PackageVersion is installed in $modFolder"
-    if (-not $keptSettings) { Say '   Player 2 is Batman. To choose another character, open mod.toml in that folder with Notepad.' }
+    if (-not $keptSettings) { Say '   Players 2, 3 and 4 are Batman. To choose their characters: at the main menu, Options > Split-screen.' }
     if (Test-Path -LiteralPath $asideRoot) { Say "   Older files were moved to $asideRoot" }
-    Say '   To play: connect two controllers, start the game, and at the main menu press G on the'
-    Say '   keyboard to add player 2. See README.md for the keys.'
+    Say '   To play: connect one controller per player, start the game, and at the main menu press G on'
+    Say '   the keyboard once for each extra player (up to 4 players). See README.md for the keys.'
     Finish 0
 }
 
