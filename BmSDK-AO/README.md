@@ -7,7 +7,7 @@ BmSDK lets you write mods for the Arkham games as C# scripts. It was made for Ba
 You need it to run script mods for Arkham Origins, such as
 [Arkham Origins Split-Screen](#mods-that-use-it). On its own it changes nothing in the game.
 
-Version 1.0.0. This is an unofficial port; it is not made or supported by the BmSDK team.
+Version 1.0.1. This is an unofficial port; it is not made or supported by the BmSDK team.
 There are two downloads of the same files: the GitHub download with an installer, and the
 **Nexus version** without one (see [Nexus version](#nexus-version-no-installer-copy-by-hand)).
 
@@ -64,7 +64,7 @@ in the GitHub download. Its files are laid out exactly as they go into the game 
 
 1. Close the game if it is running.
 2. Extract the download (right-click the zip, **Extract All**). Open the extracted
-   `BmSDK-AO 1.0.0 Nexus version` folder.
+   `BmSDK-AO 1.0.1 Nexus version` folder.
 3. Open the game folder: in Steam, right-click **Batman: Arkham Origins**, **Manage**, **Browse local
    files**. It is the folder that contains `SinglePlayer`.
 4. Look in `SinglePlayer\Binaries\Win32` of the game folder. If a `dinput8.dll` is already there, it
@@ -81,6 +81,14 @@ Then start the game from Steam as usual. To see that it works, follow
 If your antivirus program removes or blocks `dinput8.dll` or `BmSDK.Host.asi`: both are DLLs that load
 into the game, which is what some antivirus programs warn about. They are the same files as in the
 GitHub download, where the source is published.
+
+## Changes in 1.0.1
+
+- `BmSDK.Host.asi` is now a normal release build of the same source code (in 1.0.0 it was a debug
+  build), with a file description and version. It is smaller (306 KB instead of 2.2 MB), and it no
+  longer contains folder paths of the PC it was built on. Some antivirus programs had flagged the
+  1.0.0 build as suspicious. Nothing else changed; it was tested in the game with the split-screen mod.
+- If you have 1.0.0, updating is optional: install 1.0.1 over it the same way.
 
 ## Check that it works
 

@@ -60,8 +60,8 @@ By design, only player 1 can pause the game, quit, and fully use the map.
 ## Requirements
 
 1. **Batman: Arkham Origins** from Steam (current version).
-2. **BmSDK-AO 1.0.0** installed first. It is the separate "BmSDK-AO" download. (BmSDK-AO has not
-   changed since 1.0.0: if you already have it, you don't need to install it again.)
+2. **BmSDK-AO 1.0.1** installed first. It is the separate "BmSDK-AO" download. (If you already have
+   BmSDK-AO 1.0.0, the mod works with it too: 1.0.1 only rebuilds its host file.)
 3. **One game controller per player**, and a keyboard for the mod's keys.
 4. Optional, only to play as these characters (not included; get them from their authors):
    - the **Robin mod by DarkSheep**, for Robin;
@@ -253,8 +253,9 @@ Changes since 1.0.0 (released 24 December 2026).
 - While Deathstroke or Bruce Wayne (Initiation) was in detective mode, the enemies had no skeletons in
   detective mode; they keep them now when two or more players are in.
 
-**Unchanged**: BmSDK-AO is still 1.0.0; the map and Batwing fix, the quit crash fix and the rendering of
-the extra views are the same as in 1.0.0.
+**Unchanged**: the map and Batwing fix, the quit crash fix and the rendering of the extra views are the
+same as in 1.0.0. BmSDK-AO 1.0.1 only rebuilds BmSDK-AO's host file (it works the same; 1.0.0 still
+works with this mod).
 
 ## Known issues
 

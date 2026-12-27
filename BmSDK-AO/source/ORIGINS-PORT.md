@@ -47,3 +47,8 @@ written for Arkham City classes.
 As for BmSDK-AC (see `README.md` and https://bmsdk.dev/docs/contributing/building/): Visual Studio with
 the C++ (x86) and .NET desktop workloads, then build `BmSDK.Host`, `BmSDK.Generator` and `BmSDK`
 from `BmSDK.slnx` (x86). The release's `files\Binaries\Win32` folder shows the expected output layout.
+
+The released `BmSDK.Host.asi` (since BmSDK-AO 1.0.1) is `BmSDK.Host` built alone in the **Release|x86**
+configuration; it goes to `publish\Binaries\Win32\plugins`. That configuration is a normal release
+build (static release C runtime, optimised, no incremental linking, vcpkg Release libraries) with a
+version resource (`BmSDK.Host.rc`). In BmSDK-AC, and in BmSDK-AO 1.0.0, it was a debug build.

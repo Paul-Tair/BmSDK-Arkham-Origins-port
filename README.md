@@ -4,7 +4,8 @@ Local split-screen co-op for up to four players for **Batman: Arkham Origins** o
 and **BmSDK-AO**, the port of the BmSDK modding framework from Arkham City to Arkham Origins that the
 co-op mod runs on.
 
-Arkham Origins Split-Screen **1.1.0** with BmSDK-AO **1.0.0** (BmSDK-AO has not changed since 1.0.0).
+Arkham Origins Split-Screen **1.1.0** with BmSDK-AO **1.0.1** (1.0.1 only rebuilds BmSDK-AO's host file;
+see [its changes](BmSDK-AO/README.md#changes-in-101)).
 This is an unofficial fan project; it is not affiliated with or endorsed by Warner Bros. Games,
 WB Games Montréal, Rocksteady Studios or DC.
 
@@ -29,8 +30,8 @@ The full list of changes since 1.0.0 is in the mod's README:
 Go to the **[latest release](https://github.com/Paul-Tair/BmSDK-Arkham-Origins-port/releases/latest)**
 and download both files:
 
-1. **`BmSDK-AO.zip`**: BmSDK-AO 1.0.0. Install this first. If you already installed it for 1.0.0, you
-   don't need to install it again.
+1. **`BmSDK-AO.zip`**: BmSDK-AO 1.0.1. Install this first. If you already have 1.0.0, the mod works
+   with it too; installing 1.0.1 over it is optional.
 2. **`ArkhamOrigins-SplitScreen.zip`**: the split-screen mod, 1.1.0.
 
 Or, on this page, click the green **Code** button and choose **Download ZIP**: that one file holds both
@@ -60,7 +61,7 @@ choose **Properties** and tick **Unblock**.
 
 1. Close the game, and open the game folder: in Steam, right-click **Batman: Arkham Origins**,
    **Manage**, **Browse local files**. It is the folder that contains `SinglePlayer`.
-2. **BmSDK-AO**: extract the `BmSDK-AO 1.0.0 Nexus version` download. If the game's
+2. **BmSDK-AO**: extract the `BmSDK-AO 1.0.1 Nexus version` download. If the game's
    `SinglePlayer\Binaries\Win32` already has a `dinput8.dll` from another mod, copy it somewhere safe
    first. Then drag the download's `SinglePlayer` folder into the game folder, and choose to merge the
    folders and replace the files.

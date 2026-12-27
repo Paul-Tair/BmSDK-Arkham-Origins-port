@@ -32,9 +32,12 @@ $OldScriptsRel  = 'BMGame\_SplitScreen-old-scripts'
 $PackageRoot    = Split-Path -Parent $PSScriptRoot
 $PayloadRoot    = Join-Path $PackageRoot ('files\' + $ModFolderName)
 
-# The BmSDK-AO build this release was tested with (BmSDK.dll, BmSDK.Host.asi)
+# The BmSDK-AO builds this release was tested with (BmSDK.dll; BmSDK.Host.asi of 1.0.0 and of 1.0.1)
 $TestedBmSdkDll  = '36499672B913BEC0389BB909DE759BEF76055594AA6E6CC1E91C5B676FAFEE9A'
-$TestedBmSdkHost = '25C9D9F9D2DCDB66C92083E7653EEEFAEA43FEB15B8A03AB1364C6B44E142574'
+$TestedBmSdkHost = @(
+    '25C9D9F9D2DCDB66C92083E7653EEEFAEA43FEB15B8A03AB1364C6B44E142574',
+    '9A6F53CC3CB8057C8C6ECFF04989E0A1EAA092CC91DA7F64D75F4E4AC74308B9'
+)
 
 # ------------------------------------------------------------------ messages
 
@@ -301,9 +304,9 @@ function Install-Mod([string]$singlePlayer) {
     }
     $bmsdkRecord = Read-Record (Join-Path $win32 'BmSDK-AO.install.json')
     if ($bmsdkRecord) { Good "BmSDK-AO $($bmsdkRecord.version) is installed." } else { Good 'BmSDK is installed (by hand).' }
-    if ((Get-Sha256 $bmsdkDll) -ne $TestedBmSdkDll -or (Get-Sha256 $bmsdkHost) -ne $TestedBmSdkHost) {
-        Warn "This BmSDK build is not the one this release of the mod was tested with (BmSDK-AO 1.0.0)."
-        Warn 'If the mod does not load, check BmSDK.log, or install BmSDK-AO 1.0.0.'
+    if ((Get-Sha256 $bmsdkDll) -ne $TestedBmSdkDll -or $TestedBmSdkHost -notcontains (Get-Sha256 $bmsdkHost)) {
+        Warn "This BmSDK build is not one this release of the mod was tested with (BmSDK-AO 1.0.0 or 1.0.1)."
+        Warn 'If the mod does not load, check BmSDK.log, or install BmSDK-AO 1.0.1.'
     }
 
     $bmGame = Join-Path $singlePlayer 'BMGame'

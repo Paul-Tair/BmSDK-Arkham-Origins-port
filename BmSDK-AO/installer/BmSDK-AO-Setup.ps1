@@ -21,7 +21,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
 $PackageName    = 'BmSDK-AO'
-$PackageVersion = '1.0.0'
+$PackageVersion = '1.0.1'
 $ExpectedStamp  = [uint32]0x53597942          # BatmanOrigins.exe, Steam build of 24 April 2014
 $SteamAppId     = '209000'
 $RecordRelPath  = 'Binaries\Win32\BmSDK-AO.install.json'

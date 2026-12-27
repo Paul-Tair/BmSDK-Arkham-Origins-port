@@ -452,3 +452,21 @@ Two folders, in the user's Downloads, for GitHub (workspace copy: `/home/claude/
   byte for byte the 1.0.0 release's, and its install record lists the same 289 files), so it stays 1.0.0. Also a
   "Nexus version" of each package without Install.bat/Uninstall.bat/installer scripts (Nexus quarantined the 1.0
   uploads; the mod package holds nothing executable but its .bat/.ps1), laid out to be copied into the game folder.
+- Nexus flag on "BmSDK-AO 1.0.0 Nexus version.zip" (26 December): VirusTotal 1/65 on the zip (Bkav Pro
+  W32.Malware.B9AAD032). By file: BmSDK.Host.asi 3/69 (Bkav Pro W32.Malware.B9AAD032, Cynet "Malicious
+  (score: 100)", Symantec ML.Attribute.HighConfidence: machine-learning/heuristic verdicts); dinput8.dll
+  (Ultimate ASI Loader) 0/69; BmSDK.dll 0/69. The released BmSDK.Host.asi is a debug build (the project's
+  "Release" configuration also used the debug CRT, _DEBUG and vcpkg Debug): incremental linking (.textbss,
+  a writable+executable section), Just My Code (.msvcjmc), no version information, and the builder's
+  folder paths in its strings. Change for 1.0.1 (not built or tested yet): BmSDK.Host's Release
+  configuration is now a real release build (/MT, NDEBUG, /O2, no incremental linking, no JMC, vcpkg
+  Release, /PDBALTPATH:%_PDB%) and the DLL gets a version resource (BmSDK.Host.rc). Same source code; no
+  code in the host uses _DEBUG or assert. The user builds it in Visual Studio (Release|x86, BmSDK.Host only).
+- BmSDK-AO 1.0.1 (26 December): the user built BmSDK.Host (Release|x86) in Visual Studio: 313,344 bytes,
+  SHA-256 9A6F53CC..., sections .text/.rdata/.data/.detourc/.detourd/.fptable/.rsrc/.reloc (no RWX
+  section, no .msvcjmc), same imports (KERNEL32, USER32, ADVAPI32) and export, version resource present,
+  no user folder paths. Installed in the game (1.0.0 file kept in SinglePlayer\_BmSDK-host-1.0.0-backup).
+  Test (two players, story, gliding, grappling, fights): BmSDK.Host.log the same steps as before, start-up
+  11 s as before, 26 scripts compiled, 106-124 fps, clean quit. VirusTotal: 2/68 (Cynet "Malicious
+  (score: 100)", Trapmine Suspicious.low.ml.score; Bkav and Symantec no longer flag it). Released as
+  BmSDK-AO 1.0.1 (GitHub and Nexus); the mod installer accepts both host builds.
